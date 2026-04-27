@@ -1,9 +1,11 @@
 use crate::{
-    futures::{Either8, select8},
+    kvconfig::KvConfig,
     memlog::SharedLogger,
+    shared_flash::{SharedFlash, SharedFlashMutex},
     state::SharedState,
     task::{
         net_monitor::NetStatusDynReceiver,
+        ota::OtaListenSignal,
         ssr_control::{SsrCommandSubscriber, SsrDutyDynReceiver, SsrDutyDynSender},
         temp_sensor::TempSensorDynReceiver,
     },
@@ -11,16 +13,20 @@ use crate::{
 use alloc::{
     format,
     string::{String, ToString},
+    vec::Vec,
 };
-use const_format::concatcp;
-use embassy_net::{IpAddress, IpEndpoint, dns::DnsQueryType, tcp::TcpSocket};
-use embassy_sync::pubsub::WaitResult;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_net::{IpEndpoint, dns::DnsQueryType, tcp::TcpSocket};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel, pubsub::WaitResult};
+use embassy_time::{Duration, Timer};
+use esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN;
+use esp_kvstore::KeyValueStore;
+use esp_storage::FlashStorage;
 use mountain_mqtt::{
     client::{
         Client, ClientError, ClientNoQueue, ClientReceivedEvent, ConnectionSettings, EventHandler,
         EventHandlerError,
     },
+    client_state::ClientStateError,
     data::{
         property::{Property, PublishProperty},
         quality_of_service::QualityOfService,
@@ -29,28 +35,117 @@ use mountain_mqtt::{
     embedded_io_async::ConnectionEmbedded,
     packets::connect::Will,
 };
+use topic::{Topic, TopicTable};
 
 const MQTT_PING_INTERVAL: Duration = Duration::from_secs(20);
-const MQTT_DUTY_TIMEOUT: Duration = Duration::from_secs(60);
-const MQTT_SERVER_ADDR: &str = "broker.abu";
-const MQTT_PORT: u16 = 1883;
 const MQTT_TIMEOUT_MS: u32 = 5000;
 const MQTT_PROPERTIES: usize = 16;
-const MQTT_HEATER_TOPIC_ROOT: &str = "devices/heater";
-use crate::config::MQTT_CLIENT_ID;
-use crate::config::MQTT_TOPIC_DEVICE_NAME;
+// Largest kvstore configuration we accept.
+const CONFIG_BUFFER_SIZE: usize = 2 * 1024;
 
-macro_rules! topic_heater {
-    ($TAIL:expr) => {
-        concatcp!(
-            MQTT_HEATER_TOPIC_ROOT,
-            '/',
-            MQTT_TOPIC_DEVICE_NAME,
-            '/',
-            $TAIL
-        )
-    };
+// TODO writeme
+const MQTT_DUTY_TIMEOUT: Duration = Duration::from_secs(60);
+
+// A channel to send kvstore configurations back to the main loop for publishing.
+const CONFIG_CHANNEL_CAPACITY: usize = 1;
+type ConfigChannel = channel::Channel<NoopRawMutex, Vec<u8>, CONFIG_CHANNEL_CAPACITY>;
+type ConfigSender<'c> = channel::Sender<'c, NoopRawMutex, Vec<u8>, CONFIG_CHANNEL_CAPACITY>;
+
+/// Topics to subscribe to when connected.
+const SUBSCRIBE_TOPICS: &[Topic] = &[
+    Topic::DutySet,
+    Topic::ConfigSet,
+    Topic::ConfigGet,
+    Topic::OtaOpen,
+];
+
+pub struct MqttConfig {
+    pub server_host: heapless::String<32>,
+    pub server_port: u16,
+    pub client_id: heapless::String<32>,
+    pub topic_device_name: heapless::String<16>,
 }
+
+mod topic {
+    use alloc::{format, string::String, vec::Vec};
+    use strum::{EnumCount, VariantNames};
+
+    const MQTT_TOPIC_ROOT: &str = "devices/heater";
+
+    #[derive(Clone, Copy, strum::EnumCount, strum::VariantNames)]
+    #[repr(usize)]
+    pub enum Topic {
+        // MQTT status (online/offline) with LWT.
+        #[strum(serialize = "status")]
+        Status,
+
+        // KV configuration entries.
+        #[strum(serialize = "config")]
+        Config,
+        #[strum(serialize = "config/set")]
+        ConfigSet,
+        #[strum(serialize = "config/get")]
+        ConfigGet,
+
+        // Set and read the duty cycle of the SSR.
+        #[strum(serialize = "duty")]
+        Duty,
+        #[strum(serialize = "duty/set")]
+        DutySet,
+
+        // WRITEME
+        #[strum(serialize = "ssr")]
+        Ssr,
+
+        // Case temperature sensor.
+        #[strum(serialize = "temp/case")]
+        TempCase,
+
+        // Open an OTA update window.
+        #[strum(serialize = "ota/open")]
+        OtaOpen,
+
+        // Network interface updates.
+        #[strum(serialize = "net")]
+        Net,
+
+        // Log entries.
+        #[strum(serialize = "log")]
+        Log,
+
+        // HeaterState updates.
+        #[strum(serialize = "state")]
+        State,
+    }
+
+    pub struct TopicTable {
+        values: [String; Topic::COUNT],
+    }
+
+    impl TopicTable {
+        pub fn build(device_name: &str) -> Self {
+            Self {
+                values: Topic::VARIANTS
+                    .iter()
+                    .map(|topic| format!("{MQTT_TOPIC_ROOT}/{device_name}/{topic}"))
+                    .collect::<Vec<String>>()
+                    .try_into()
+                    .unwrap(),
+            }
+        }
+    }
+
+    impl core::ops::Index<Topic> for TopicTable {
+        type Output = str;
+        fn index(&self, topic: Topic) -> &Self::Output {
+            self.values[topic as usize].as_str()
+        }
+    }
+}
+
+//
+// Broker connection.
+//
 
 struct MqttDelay;
 impl mountain_mqtt::client::Delay for MqttDelay {
@@ -59,200 +154,204 @@ impl mountain_mqtt::client::Delay for MqttDelay {
     }
 }
 
-type MqttClient<'a> =
-    ClientNoQueue<'a, ConnectionEmbedded<TcpSocket<'a>>, MqttDelay, MqttHandler, MQTT_PROPERTIES>;
-
-async fn connect_to_broker<'a>(
-    stack: embassy_net::Stack<'static>,
-    broker_addr: IpAddress,
-    rx_buffer: &'a mut [u8],
-    tx_buffer: &'a mut [u8],
-    mqtt_buffer: &'a mut [u8],
-    delay: MqttDelay,
-    event_handler: MqttHandler,
-) -> Result<MqttClient<'a>, String> {
-    // Open a TCP connection to the broker.
-    let mut socket = TcpSocket::new(stack, rx_buffer, tx_buffer);
-    socket
-        .connect(IpEndpoint::new(broker_addr, MQTT_PORT))
-        .await
-        .map_err(|err| format!("{err:?}"))?;
-
-    // Create an MQTT client.
-    let mqtt_conn = ConnectionEmbedded::new(socket);
-
-    let mut mqtt_client = ClientNoQueue::new(
-        mqtt_conn,
-        mqtt_buffer,
-        delay,
-        MQTT_TIMEOUT_MS,
-        event_handler,
-    );
-
-    // // PayloadFormatIndicator '0' -> unspecified byte stream
-    // // PayloadFormatIndicator '1' -> UTF-8 encoded payload
-    // let mut will_properties: heapless::Vec<_, 1> = heapless::Vec::new();
-    // will_properties
-    //     .push(WillProperty::PayloadFormatIndicator(
-    //         PayloadFormatIndicator::new(1),
-    //     ))
-    //     .unwrap();
-
-    // Set up a LWT marking the client as offline if it is disconnected.
-    let will = Will::new(
-        QualityOfService::Qos1,
-        true,
-        topic_heater!("status"),
-        "offline".as_bytes(),
-        heapless::Vec::<_, 0>::new(),
-    );
-
-    // Open the MQTT connection.
-    mqtt_client
-        .connect_with_will(
-            &ConnectionSettings::unauthenticated(MQTT_CLIENT_ID),
-            Some(will),
-        )
-        .await
-        .map_err(|err| format!("{err:?}"))?;
-
-    Ok(mqtt_client)
-}
-
-// TODO
-// - send autodiscovery JSON configuration payloads
-//   - https://aistudio.google.com/prompts/1xXkhLHZ8cvOB_IL_hcf-Coo9JO3_lfM1
-// - send memlogs to mqtt
-// + setup last will and testament
-// + publish "online" to the /status topic
-// + subscribe to the duty cycle command topic: /duty/set
-// + send received values to duty control channel
-// + confirm values to /duty
-//   - TODO working?
-// + send case temperature to mqtt
+type MqttClient<'a> = ClientNoQueue<
+    'a,
+    ConnectionEmbedded<TcpSocket<'a>>,
+    MqttDelay,
+    MqttHandler<'a>,
+    MQTT_PROPERTIES,
+>;
 
 #[embassy_executor::task]
 pub async fn run(
     stack: embassy_net::Stack<'static>,
+    config: MqttConfig,
+    shared_flash: &'static SharedFlashMutex<FlashStorage<'static>>,
     ssrcontrol_duty_sender: SsrDutyDynSender,
     mut ssrcontrol_duty_receiver: SsrDutyDynReceiver,
+    mut ssrcontrol_command_subscriber: SsrCommandSubscriber,
+    heater_state: SharedState, // TODO rework
     mut netstatus_receiver: NetStatusDynReceiver,
     mut tempsensor_receiver: TempSensorDynReceiver,
-    mut ssrcontrol_command_subscriber: SsrCommandSubscriber,
+    otalisten_signal: &'static OtaListenSignal,
     memlog: SharedLogger,
-    state: SharedState,
 ) {
-    let broker_addr = 'dns: loop {
-        match stack.dns_query(MQTT_SERVER_ADDR, DnsQueryType::A).await {
-            Ok(mut dns_result) => match dns_result.pop() {
-                Some(addr) => break 'dns addr,
-                None => memlog.warn("empty dns response to broker address query"),
-            },
-            Err(_) => memlog.warn("failed to resolve broker address from dns"),
-        };
-
-        // Retry DNS request every 10 seconds.
-        Timer::after_secs(10).await;
-    };
-
-    let mut rx_buffer = [0u8; 1024];
-    let mut tx_buffer = [0u8; 1024];
-    let mut mqtt_buffer = [0u8; 2048];
+    let topics = TopicTable::build(&config.topic_device_name);
+    let config_channel = ConfigChannel::new();
 
     // Enable log watching and get a receiver.
     memlog.enable_watch();
     let mut logwatch_receiver = memlog.watch().unwrap();
 
-    // We continue this loop if the mqtt client is disconnected.
+    //
+    // Connect loop.
+    //
+
+    let mut rx_buffer = [0u8; 1024];
+    let mut tx_buffer = [0u8; 1024];
+    let mut mqtt_buffer = [0u8; 2048];
+
+    // We continue this loop if the mqtt client is disconnected or failed to connect.
     'connect: loop {
-        // Loop, attempting to reconnect
-        let mut mqtt_client = 'client_connect: loop {
+        // Short pause before the first connection and any reconnection attempts.
+        Timer::after_secs(5).await;
+
+        // Wait for the network to be up and running.
+        while !stack.is_config_up() {
+            Timer::after(Duration::from_millis(500)).await;
+        }
+
+        //
+        // Resolve the broker hostname.
+        let Ok(Some(broker_addr)) = stack
+            .dns_query(&config.server_host, DnsQueryType::A)
+            .await
+            .map(|mut v| v.pop())
+        else {
+            memlog.warn("mqtt: hostname: failed to resolve");
+            continue 'connect;
+        };
+
+        //
+        // Open a TCP socket to the broker.
+        let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
+        if let Err(error) = socket
+            .connect(IpEndpoint::new(broker_addr, config.server_port))
+            .await
+        {
+            memlog.warn(format!("mqtt: failed to connect to broker: {error:?}"));
+            continue 'connect;
+        }
+
+        //
+        // Attempt an MQTT connection.
+        let connect_catch: Result<MqttClient, ClientError> = async {
             let delay = MqttDelay;
             let event_handler = MqttHandler {
+                topics: &topics,
+                shared_flash,
+                config_sender: config_channel.sender(),
                 ssrcontrol_duty_sender: ssrcontrol_duty_sender.clone(),
+                heater_state,
+                otalisten_signal,
                 memlog,
-                state,
             };
 
-            match connect_to_broker(
-                stack,
-                broker_addr,
-                &mut rx_buffer,
-                &mut tx_buffer,
+            // Create an MQTT client.
+            let mqtt_conn = ConnectionEmbedded::new(socket);
+            let mut mqtt_client = ClientNoQueue::new(
+                mqtt_conn,
                 &mut mqtt_buffer,
                 delay,
+                MQTT_TIMEOUT_MS,
                 event_handler,
-            )
-            .await
-            {
-                Ok(client) => break 'client_connect client,
-                Err(error) => {
-                    memlog.warn(format!("failed to connect to mqtt broker: {error}"));
-                    Timer::after_secs(10).await;
-                    continue 'client_connect;
-                }
+            );
+
+            // // PayloadFormatIndicator '0' -> unspecified byte stream
+            // // PayloadFormatIndicator '1' -> UTF-8 encoded payload
+            // let mut will_properties: heapless::Vec<_, 1> = heapless::Vec::new();
+            // will_properties
+            //     .push(WillProperty::PayloadFormatIndicator(
+            //         PayloadFormatIndicator::new(1),
+            //     ))
+            //     .unwrap();
+
+            // Set up a LWT marking the client as offline if it is disconnected.
+            let will = Will::new(
+                QualityOfService::Qos1,
+                true,
+                &topics[Topic::Status],
+                "offline".as_bytes(),
+                heapless::Vec::<_, 0>::new(),
+            );
+
+            // Open the MQTT connection.
+            mqtt_client
+                .connect_with_will(
+                    &ConnectionSettings::unauthenticated(&config.client_id),
+                    Some(will),
+                )
+                .await?;
+
+            // Publish an 'online' status.
+            mqtt_client
+                .publish(
+                    &topics[Topic::Status],
+                    "online".as_bytes(),
+                    QualityOfService::Qos1,
+                    true,
+                )
+                .await?;
+
+            Ok(mqtt_client)
+        }
+        .await;
+
+        let mut mqtt_client = match connect_catch {
+            Ok(client) => client,
+            Err(error) => {
+                // Something went wrong, retry the connection steps.
+                memlog.warn(format!("mqtt: failed to initialize: {error}"));
+                continue 'connect;
             }
         };
 
-        // Publish an 'online' status.
-        if mqtt_client
-            .publish(
-                topic_heater!("status"),
-                "online".as_bytes(),
-                QualityOfService::Qos1,
-                true,
-            )
-            .await
-            .is_err()
-        {
-            // Something went wrong, retry the connection.
-            Timer::after_secs(10).await;
-            continue 'connect;
+        // Subscribe to topics.
+        memlog.info("mqtt: subscribing to topics");
+        for sub_topic in SUBSCRIBE_TOPICS {
+            if mqtt_client
+                .subscribe(&topics[*sub_topic], QualityOfService::Qos1)
+                .await
+                .is_err()
+            {
+                // Something went wrong, retry the connection.
+                continue 'connect;
+            }
         }
 
-        // Subscribe to duty cycle updates.
-        if mqtt_client
-            .subscribe(topic_heater!("duty/set"), QualityOfService::Qos1)
-            .await
-            .is_err()
-        {
-            // Something went wrong, retry the connection.
-            Timer::after_secs(10).await;
-            continue 'connect;
-        }
+        // Connected.
+        memlog.info("mqtt: connected");
+
+        //
+        // Main loop.
+        //
 
         // We continue this loop if the mqtt client throws an error but did not disconnect.
         'main: loop {
             let catch: Result<(), ClientError> = async {
                 let mut ping_fut = Timer::after(MQTT_PING_INTERVAL);
-                let mut duty_periodic_fut = Timer::after(MQTT_DUTY_TIMEOUT);
                 // Poor API design of mountain-mqtt forces us to poll periodically.
                 let mut poll_fut = Timer::after_secs(1);
 
+                let mut duty_periodic_fut = Timer::after(MQTT_DUTY_TIMEOUT);
+
                 '_select: loop {
                     let duty_fut = ssrcontrol_duty_receiver.changed();
+                    let ssrcmd_fut = ssrcontrol_command_subscriber.next_message();
                     let temp_fut = tempsensor_receiver.changed();
+                    let config_fut = config_channel.receive();
                     let net_fut = netstatus_receiver.changed();
                     let log_fut = logwatch_receiver.changed();
-                    let ssrcmd_fut = ssrcontrol_command_subscriber.next_message();
 
-                    match select8(
+                    embassy_infinite_futures::generate_select!(9);
+                    match select9(
                         duty_fut,
                         &mut duty_periodic_fut,
+                        ssrcmd_fut,
                         temp_fut,
+                        config_fut,
                         net_fut,
                         log_fut,
-                        ssrcmd_fut,
                         &mut ping_fut,
                         &mut poll_fut,
                     )
                     .await
                     {
                         // Publish duty updates.
-                        Either8::First(duty) => {
+                        Either9::Future1(duty) => {
                             mqtt_client
                                 .publish(
-                                    topic_heater!("duty"),
+                                    &topics[Topic::Duty],
                                     duty.to_string().as_bytes(),
                                     QualityOfService::Qos0,
                                     false,
@@ -264,11 +363,11 @@ pub async fn run(
                         }
 
                         // Publish the current duty if no updates were issued recently.
-                        Either8::Second(_timeout) => {
+                        Either9::Future2(_timeout) => {
                             if let Some(duty) = ssrcontrol_duty_receiver.try_get() {
                                 mqtt_client
                                     .publish(
-                                        topic_heater!("duty"),
+                                        &topics[Topic::Duty],
                                         duty.to_string().as_bytes(),
                                         QualityOfService::Qos0,
                                         false,
@@ -280,50 +379,12 @@ pub async fn run(
                             duty_periodic_fut = Timer::after(MQTT_DUTY_TIMEOUT);
                         }
 
-                        // Publish case temperature sensor readings.
-                        Either8::Third(temp) => {
-                            if let Ok(data) = temp {
-                                mqtt_client
-                                    .publish(
-                                        topic_heater!("temp/case"),
-                                        data.temperature.to_string().as_bytes(),
-                                        QualityOfService::Qos0,
-                                        false,
-                                    )
-                                    .await?;
-                            }
-                        }
-
-                        // Publish network status updates.
-                        Either8::Fourth(net) => {
-                            mqtt_client
-                                .publish(
-                                    topic_heater!("net"),
-                                    format!("{net:?}").as_bytes(),
-                                    QualityOfService::Qos0,
-                                    false,
-                                )
-                                .await?;
-                        }
-
-                        // Publish logs.
-                        Either8::Fifth(log) => {
-                            mqtt_client
-                                .publish(
-                                    topic_heater!("log"),
-                                    format!("{log}").as_bytes(),
-                                    QualityOfService::Qos0,
-                                    false,
-                                )
-                                .await?;
-                        }
-
                         // Publish SSR commands.
-                        Either8::Sixth(ssr_cmd) => {
+                        Either9::Future3(ssr_cmd) => {
                             if let WaitResult::Message(cmd) = ssr_cmd {
                                 mqtt_client
                                     .publish(
-                                        topic_heater!("ssr"),
+                                        &topics[Topic::Ssr],
                                         format!("{cmd:?}").as_bytes(),
                                         QualityOfService::Qos0,
                                         false,
@@ -332,14 +393,64 @@ pub async fn run(
                             }
                         }
 
+                        // Publish case temperature sensor readings.
+                        Either9::Future4(sensor_data) => {
+                            if let Ok(temp) = sensor_data.temperature {
+                                mqtt_client
+                                    .publish(
+                                        &topics[Topic::TempCase],
+                                        temp.to_string().as_bytes(),
+                                        QualityOfService::Qos0,
+                                        false,
+                                    )
+                                    .await?;
+                            }
+                        }
+
+                        // Publish config snapshots requested or confirmed by the handler.
+                        Either9::Future5(config) => {
+                            mqtt_client
+                                .publish(
+                                    &topics[Topic::Config],
+                                    config.as_slice(),
+                                    QualityOfService::Qos0,
+                                    false,
+                                )
+                                .await?;
+                        }
+
+                        // Publish network status updates.
+                        Either9::Future6(net) => {
+                            mqtt_client
+                                .publish(
+                                    &topics[Topic::Net],
+                                    format!("{net:?}").as_bytes(),
+                                    QualityOfService::Qos0,
+                                    false,
+                                )
+                                .await?;
+                        }
+
+                        // Publish logs.
+                        Either9::Future7(log) => {
+                            mqtt_client
+                                .publish(
+                                    &topics[Topic::Log],
+                                    format!("{log}").as_bytes(),
+                                    QualityOfService::Qos0,
+                                    false,
+                                )
+                                .await?;
+                        }
+
                         // Periodically send a ping to the server.
-                        Either8::Seventh(_ping) => {
+                        Either9::Future8(_ping) => {
                             mqtt_client.send_ping().await?;
-                            ping_fut = Timer::after_secs(10);
+                            ping_fut = Timer::after(MQTT_PING_INTERVAL);
                         }
 
                         // Periodic poll for MQTT messages.
-                        Either8::Eighth(_timeout) => {
+                        Either9::Future9(_trigger) => {
                             mqtt_client.poll(false).await?;
                             poll_fut = Timer::after_secs(1);
                         }
@@ -348,28 +459,71 @@ pub async fn run(
             }
             .await; // async catch
 
-            match catch {
-                Err(ClientError::Disconnected(reason)) => {
-                    memlog.info(format!("mqtt client disconnected: {reason}"));
-                    continue 'connect;
+            if let Err(error) = catch {
+                use ClientError::*;
+                use ClientStateError::*;
+
+                match error {
+                    // These errors should trigger reconnection or we might end up in an endless 'main loop.
+                    ClientError::PacketWrite(_)
+                    | ClientError::PacketRead(_)
+                    | TimeoutOnResponsePacket
+                    | ReceiveTimeoutServerUnresponsive
+                    | EmptyTopicNameWithAliasesDisabled
+                    | Disconnected(_)
+                    | ClientState(NotConnected | ReceiveWhenNotConnectedOrConnecting) => {
+                        memlog.warn(format!("mqtt: client error, reconnecting: {error}"));
+                        continue 'connect;
+                    }
+
+                    ClientState(
+                        AuthNotSupported
+                        | ReceivedQos2PublishNotSupported
+                        | UnexpectedPuback
+                        | UnexpectedPubackPacketIdentifier
+                        | UnexpectedSuback
+                        | UnexpectedSubackPacketIdentifier
+                        | UnexpectedUnsuback
+                        | UnexpectedUnsubackPacketIdentifier
+                        | UnexpectedPingresp
+                        | ServerOnlyMessageReceived
+                        | ReceivedConnackWhenNotConnecting,
+                    ) => {
+                        memlog.warn(format!("mqtt: protocol-fatal error, reconnecting: {error}"));
+                        continue 'connect;
+                    }
+
+                    noncrit_error => {
+                        memlog.info(format!("mqtt: client error: {noncrit_error}"));
+                        continue 'main;
+                    }
                 }
-                Err(error) => {
-                    memlog.info(format!("mqtt client error: {error}"));
-                    continue 'main;
-                }
-                Ok(()) => (),
             }
         } // 'main loop
     } // 'connect loop
 }
 
-struct MqttHandler {
+//
+// MQTT handling of incoming messages.
+//
+
+struct MqttHandler<'h> {
+    topics: &'h TopicTable,
+    shared_flash: &'static SharedFlashMutex<FlashStorage<'static>>,
+    config_sender: ConfigSender<'h>,
     ssrcontrol_duty_sender: SsrDutyDynSender,
+    heater_state: SharedState, // TODO
+    otalisten_signal: &'static OtaListenSignal,
     memlog: SharedLogger,
-    state: SharedState,
 }
 
-impl<const P: usize> EventHandler<P> for MqttHandler {
+impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
+    // EventHandler::handle_event` errors are treated as client errors, not
+    // normal packet-level outcomes.
+    //
+    // `EventHandlerError`s “propagate to the user of the client, and so are
+    // likely to cause the client to be disconnected”. Log or use another error
+    // path if you do not want that behavior.
     async fn handle_event(
         &mut self,
         event: ClientReceivedEvent<'_, P>,
@@ -378,51 +532,121 @@ impl<const P: usize> EventHandler<P> for MqttHandler {
             return Ok(());
         };
 
-        // Receive SSR duty updates and set the heater duty cycle.
-        if message.topic_name.eq(topic_heater!("duty/set")) {
-            let duty_str = core::str::from_utf8(message.payload)?;
+        match message.topic_name {
+            // Receive pincontrol commands on devices/display/<id>/control/set
+            topic if topic == &self.topics[Topic::DutySet] => {
+                // TODO review
+                let duty_str = core::str::from_utf8(message.payload)?;
 
-            let duty: u8 = duty_str
-                .parse()
-                .map_err(|_| EventHandlerError::InvalidApplicationMessage)?;
+                let duty: u8 = duty_str
+                    .parse()
+                    .map_err(|_| EventHandlerError::InvalidApplicationMessage)?;
 
-            if !((0..=100).contains(&duty)) {
-                return Err(EventHandlerError::UnexpectedApplicationMessage);
-            }
-
-            // Is there a UserProperty "remote:<id>" indicating that the duty setter is a remote?
-            let control_remote = find_user_property(&message.properties, "remote", None)
-                .map(|property| property.value());
-
-            if let Some(remote_id) = control_remote {
-                // The duty sender is a remote.
-                let state_result = self.state.lock().await.remote_update_duty(remote_id, duty);
-
-                if let Err(error) = state_result {
-                    self.memlog.warn(format!("state error: {error}"));
+                if !((0..=100).contains(&duty)) {
                     return Err(EventHandlerError::UnexpectedApplicationMessage);
                 }
-            } else {
-                // No remote indicator means the duty setting is "manual".
-                self.state.lock().await.transition_to_manual(duty);
+
+                // Is there a UserProperty "remote:<id>" indicating that the duty setter is a remote?
+                let control_remote = find_user_property(&message.properties, "remote", None)
+                    .map(|property| property.value());
+
+                if let Some(remote_id) = control_remote {
+                    // The duty sender is a remote.
+                    let state_result = self
+                        .heater_state
+                        .lock()
+                        .await
+                        .remote_update_duty(remote_id, duty);
+
+                    if let Err(error) = state_result {
+                        self.memlog.warn(format!("state error: {error}"));
+                        return Err(EventHandlerError::UnexpectedApplicationMessage);
+                    }
+                } else {
+                    // No remote indicator means the duty setting is "manual".
+                    self.heater_state.lock().await.transition_to_manual(duty);
+                }
+
+                self.ssrcontrol_duty_sender.send(duty);
+
+                Ok(())
             }
 
-            self.ssrcontrol_duty_sender.send(duty);
-            return Ok(());
+            // Open an OTA window when messaged on devices/display/<id>/ota/open
+            topic if topic == &self.topics[Topic::OtaOpen] => {
+                self.otalisten_signal.signal(super::ota::OtaListen::Open);
+                Ok(())
+            }
+
+            // Receive configuration fetch requests on devices/display/<id>/config/get
+            topic if topic == &self.topics[Topic::ConfigGet] => {
+                // Note: we deliberately ignore a number of errors. The user confirmation of success is
+                // getting the new config echoed back in the `Config` topic.
+
+                // Instance a kvstore.
+                let mut ptable_buffer = [0u8; PARTITION_TABLE_MAX_LEN];
+                let mut kv_flash = SharedFlash::new(self.shared_flash);
+                let Ok(mut kvstore) = KeyValueStore::new(&mut kv_flash, &mut ptable_buffer) else {
+                    self.memlog.warn("mqtt: failed to open kvstore");
+                    return Ok(());
+                };
+
+                // Retrieve the item and send the new config back.
+                let mut kv_buffer = alloc::vec![0u8; CONFIG_BUFFER_SIZE];
+                if let Ok(Some(config)) = kvstore.fetch_item::<String>(&mut kv_buffer, &0).await {
+                    self.config_sender.try_send(config.into_bytes()).ok();
+                }
+
+                Ok(())
+            }
+
+            // Receive configuration replacement requests on devices/display/<id>/config/set
+            topic if topic == &self.topics[Topic::ConfigSet] => {
+                // Note: we deliberately ignore a number of errors. The user confirmation of success is
+                // getting the new config echoed back in the `Config` topic.
+
+                // See if the new config will deserialize.
+                let validate_config = ron::Options::default()
+                    .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+                    .from_bytes::<KvConfig>(message.payload);
+                if let Err(error) = validate_config {
+                    self.memlog.warn(format!("mqtt: invalid config: {error}"));
+                    return Ok(());
+                }
+
+                // Instance a kvstore.
+                let mut ptable_buffer = [0u8; PARTITION_TABLE_MAX_LEN];
+                let mut kv_flash = SharedFlash::new(self.shared_flash);
+                let Ok(mut kvstore) = KeyValueStore::new(&mut kv_flash, &mut ptable_buffer) else {
+                    self.memlog.warn("mqtt: failed to open kvstore");
+                    return Ok(());
+                };
+
+                // Store the item and send the new config back.
+                let mut kv_buffer = alloc::vec![0u8; CONFIG_BUFFER_SIZE];
+                let payload = Vec::from(message.payload);
+                let result = kvstore.store_item(&mut kv_buffer, &0, &payload).await;
+                if result.is_ok() {
+                    self.config_sender.try_send(payload).ok();
+                }
+
+                Ok(())
+            }
+
+            //
+            unrecognized_topic => {
+                self.memlog
+                    .warn(format!("unexpected topic: {}", unrecognized_topic));
+                // Note: we deliberately do not error on an unexpected topic.
+                Ok(())
+            }
         }
-
-        // Unrecognized topics.
-        self.memlog
-            .warn(format!("unexpected topic: {}", message.topic_name));
-
-        // Note: we deliberately do not error on an unexpected topic.
-
-        Ok(())
     }
 }
 
-fn find_user_property<'a, 'p, const N: usize>(
-    properties: &'a heapless::Vec<PublishProperty<'p>, N>,
+#[allow(dead_code)]
+fn find_user_property<'p, const N: usize>(
+    properties: &heapless::Vec<PublishProperty<'p>, N>,
     name: &str,
     value: Option<&str>,
 ) -> Option<StringPair<'p>> {
@@ -435,10 +659,10 @@ fn find_user_property<'a, 'p, const N: usize>(
             return None;
         }
 
-        if let Some(value) = value {
-            if user_property.value().value() != value {
-                return None;
-            }
+        if let Some(value) = value
+            && value != user_property.value().value()
+        {
+            return None;
         }
 
         Some(user_property.value())

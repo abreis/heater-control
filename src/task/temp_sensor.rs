@@ -1,71 +1,113 @@
-use crate::task::ssr_control::{SsrCommand, SsrCommandPublisher};
-use alloc::boxed::Box;
+use crate::memlog::SharedLogger;
+use alloc::{boxed::Box, format};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, watch};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_ds18b20::{Ds18b20, Ds18b20Error, Resolution, SensorData};
 use esp_hal::gpio;
-use esp_onewire::OneWireBus;
+use esp_onewire::{OneWireBus, OneWireBusError};
 
 pub type TempSensorWatch<const W: usize> =
-    &'static watch::Watch<NoopRawMutex, TempSensorReading, W>;
-pub type TempSensorDynSender = watch::DynSender<'static, TempSensorReading>;
-pub type TempSensorDynReceiver = watch::DynReceiver<'static, TempSensorReading>;
-
-pub type TempSensorReading = Result<SensorData, Ds18b20Error>;
+    &'static watch::Watch<NoopRawMutex, TemperatureReading, W>;
+pub type TempSensorDynSender = watch::DynSender<'static, TemperatureReading>;
+pub type TempSensorDynReceiver = watch::DynReceiver<'static, TemperatureReading>;
 
 pub fn init<const WATCHERS: usize>() -> TempSensorWatch<WATCHERS> {
     Box::leak(Box::new(watch::Watch::new()))
 }
 
-const TEMP_SENSOR_ADDRESS: u64 = 0x545A7B480B646128;
-const TEMP_MEASUREMENT_INTERVAL: Duration = Duration::from_secs(10);
+#[allow(dead_code)]
+#[derive(Copy, Clone, Debug)]
+pub struct TemperatureReading {
+    pub timestamp: Instant,
+    pub temperature: Result<f32, Ds18b20Error>,
+    pub retries: u8,
+}
 
-// Hysteresis temperature ranges for locking and unlocking the SSR control.
-const TEMP_LIMIT_HIGH: f32 = 70.0;
-const TEMP_LIMIT_LOW: f32 = 30.0;
+/// How long to wait between temperature readings.
+pub(crate) const TEMP_READING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a measurement takes (default resolution is 12 bit).
+pub(crate) const SENSOR_MEASUREMENT_TIME: Duration =
+    Duration::from_millis(Resolution::Bits12.measurement_time_ms() as u64);
+
+/// How many attempts to retry reading after a checksum error.
+pub(crate) const CHECKSUM_RETRIES: u8 = 3;
+
+const DS18B20_FAMILY_CODE: u8 = 0x28;
 
 #[embassy_executor::task]
 pub async fn temp_sensor(
     onewire_pin: gpio::AnyPin<'static>,
+    mut sensor_address: u64,
     tempsensor_sender: TempSensorDynSender,
-    ssrcontrol_command_sender: SsrCommandPublisher,
+    memlog: SharedLogger,
 ) {
-    let onewire_bus = OneWireBus::new(onewire_pin);
-    let mut sensor = Ds18b20::new(TEMP_SENSOR_ADDRESS, onewire_bus).unwrap();
+    let mut onewire_bus = OneWireBus::new(onewire_pin);
 
-    let mut temperature_exceeded = false;
+    // Try to find a temperature sensor on the bus, even if at a different address.
+    let discovered_address = match onewire_bus.find_first_device() {
+        Ok(address) => address,
+        Err(error) => {
+            memlog.warn(format!("temp: no sensor found: {error:?}"));
+            return;
+        }
+    };
+    if discovered_address != sensor_address {
+        if discovered_address.to_le_bytes()[0] == DS18B20_FAMILY_CODE {
+            sensor_address = discovered_address;
+            memlog.warn(format!(
+                "temp: using sensor found at 0x{:016X}",
+                sensor_address
+            ));
+        } else {
+            memlog.warn("temp: found a device that is not a DS18B20");
+            return;
+        }
+    }
+
+    let mut sensor = Ds18b20::new(sensor_address, onewire_bus).unwrap();
 
     loop {
-        Timer::after(TEMP_MEASUREMENT_INTERVAL).await;
+        Timer::after(TEMP_READING_INTERVAL).await;
 
-        // Attempt to catch errors from 1Wire.
-        let sensor_reading: Result<SensorData, Ds18b20Error> = async {
-            // Begin a measurement and wait for it to complete.
-            sensor.start_temp_measurement()?;
+        let mut retries = 0;
 
-            // 12bit resolution is the default, expects a 750ms wait time.
-            let wait_time_ms = Resolution::Bits12.measurement_time_ms();
-            let wait_time = Duration::from_millis(wait_time_ms as u64);
-            Timer::after(wait_time).await;
+        let sensor_reading = 'checksum_retries: loop {
+            // Attempt to catch errors from 1Wire.
+            let reading: Result<SensorData, Ds18b20Error> = async {
+                // Begin a measurement and wait for it to complete.
+                sensor.start_temp_measurement()?;
 
-            let data = sensor.read_sensor_data()?;
+                // 12bit resolution is the default, expects a 750ms wait time.
+                Timer::after(SENSOR_MEASUREMENT_TIME).await;
 
-            Ok(data)
-        }
-        .await;
+                let data = sensor.read_sensor_data()?;
 
-        // Lock the SSR if the temperature reading exceeds a limit.
-        // Unlock with hysteresis.
-        if let Ok(SensorData { temperature, .. }) = &sensor_reading {
-            if temperature_exceeded && *temperature < TEMP_LIMIT_LOW {
-                temperature_exceeded = false;
-                ssrcontrol_command_sender.publish(SsrCommand::Unlock).await;
-            } else if !temperature_exceeded && *temperature >= TEMP_LIMIT_HIGH {
-                temperature_exceeded = true;
-                ssrcontrol_command_sender.publish(SsrCommand::Lock).await;
+                Ok(data)
             }
-        }
+            .await;
 
-        tempsensor_sender.send(sensor_reading);
+            // Retry on checksum errors.
+            match reading {
+                Err(Ds18b20Error::OneWireError(OneWireBusError::ChecksumFailed))
+                    if retries < CHECKSUM_RETRIES =>
+                {
+                    retries += 1;
+                    continue 'checksum_retries;
+                }
+                _ => {
+                    break 'checksum_retries reading;
+                }
+            }
+        };
+
+        // Pull out the temperature and add a timestamp to our reading.
+        let reading = TemperatureReading {
+            timestamp: Instant::now(),
+            temperature: sensor_reading.map(|data| data.temperature),
+            retries,
+        };
+
+        tempsensor_sender.send(reading);
     }
 }
