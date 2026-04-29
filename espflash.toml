@@ -1,0 +1,18 @@
+format = "EspIdf"
+
+[idf_format_args]
+# Default 3-partition table
+# partition_table = "build/ptable/xiao-esp32c6-default.csv"
+#
+# Partition table with a dedicated flash region for KV storage
+# partition_table = "build/ptable/xiao-esp32c6-kvstore.csv"
+#
+# Two OTA slots and a kvstore.
+partition_table = "build/ptable/xiao-esp32c6-ota-kvstore.csv"
+target_app_partition = "ota_0"
+
+# Bootloader with rollback enabled.
+bootloader = "build/bootloader/esp32c6-bootloader_espidf6.0.1-rollback.bin"
+
+[flash]
+size = "4MB"

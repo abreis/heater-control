@@ -8,6 +8,8 @@ Cargo.lock
 # Every directory except whitelist.
 /*/
 !/src/
+!/docs/
+!/build/
 !/.cargo/
 
 # Every markdown except whitelist.

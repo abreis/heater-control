@@ -3,7 +3,7 @@ set shell := ["zsh", "-eu", "-o", "pipefail", "-c"]
 bin := "heater-control"
 chip := "esp32c6"
 target := "riscv32imac-unknown-none-elf"
-partition_table := "partitions/xiao-esp32c6-ota-kvstore.csv"
+partition_table := "build/ptable/xiao-esp32c6-ota-kvstore.csv"
 
 #
 

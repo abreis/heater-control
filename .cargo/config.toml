@@ -3,16 +3,16 @@
 runner = "espflash flash --monitor --chip esp32c6 --erase-parts ota"
 
 [env]
-ESP_WIFI_CONFIG_COUNTRY_CODE = "NZ"
-# ESP_WIFI_CONFIG_RX_QUEUE_SIZE = 5
-# ESP_WIFI_CONFIG_TX_QUEUE_SIZE = 3
-# ESP_WIFI_CONFIG_MAX_BURST_SIZE = 1
+# ESP_RADIO_CONFIG_WIFI_MAX_BURST_SIZE = 3
+# ESP_RADIO_CONFIG_WIFI_MTU = 1492
+# ESP_RADIO_CONFIG_EVENT_CHANNEL_CAPACITY = 2
+# ESP_RADIO_CONFIG_EVENT_CHANNEL_SUBSCRIBERS = 2
 
 # Keeps USB running when using WiFi. This allows debugging and log
 # messages via USB Serial JTAG. Turn off for best WiFi performance.
 #
 # Warning: when disabled, boot pin must be held low to flash (use button or pin).
-# ESP_WIFI_CONFIG_PHY_ENABLE_USB = "false"
+# ESP_PHY_CONFIG_PHY_ENABLE_USB = "false"
 
 [build]
 rustflags = [
