@@ -11,6 +11,7 @@ Cargo.lock
 !/docs/
 !/build/
 !/.cargo/
+!/.zed/
 
 # Every markdown except whitelist.
 /*.md

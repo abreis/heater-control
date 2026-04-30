@@ -1,0 +1,15 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "cargo": {
+          "allTargets": false,
+          "target": "riscv32imac-unknown-none-elf"
+        },
+        "check": {
+          "extraArgs": ["--release"]
+        }
+      }
+    }
+  }
+}
