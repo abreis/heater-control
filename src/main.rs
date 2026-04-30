@@ -8,7 +8,6 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use embassy_executor::{SpawnError, Spawner};
-use esp_backtrace as _;
 use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN;
@@ -16,6 +15,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::gpio;
 use esp_hal::timer::timg::TimerGroup;
 use esp_kvstore::KeyValueStore;
+use panic_halt as _;
 use shared_flash::{SharedFlash, SharedFlashMutex};
 
 mod kvconfig;
@@ -54,6 +54,11 @@ async fn main(spawner: Spawner) {
     memlog.enable_print();
     memlog.info(concat!("init: heater control v", env!("CARGO_PKG_VERSION")));
     memlog.info("init: hardware initialized");
+
+    // Print the cause of the last reset, if any.
+    if let Some(reason) = esp_hal::system::reset_reason() {
+        memlog.info(format!("init: reset reason: {reason:?}"));
+    }
 
     //
     // XIAO ESP32C6 pinout.
