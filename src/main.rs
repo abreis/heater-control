@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+use crate::task::buzzer::BuzzerAction;
 use alloc::boxed::Box;
 use alloc::format;
 use embassy_executor::{SpawnError, Spawner};
@@ -210,6 +211,9 @@ async fn main(spawner: Spawner) {
     // Set up the network stack.
     let (net_stack, net_runner) = task::net::init(wifi_interfaces.station, net_config, rng).await;
 
+    // Get a shareable channel to send buzzer control messages.
+    let buzzer_channel = task::buzzer::init();
+
     // Get a watcher to await changes in temperature sensor readings.
     let tempsensor_watch = task::temp_sensor::init::<5>();
 
@@ -234,6 +238,9 @@ async fn main(spawner: Spawner) {
     //
     // Spawn tasks.
     || -> Result<(), SpawnError> {
+        // Run the buzzer controller.
+        spawner.spawn(task::buzzer_control(pin_buzzer, buzzer_channel)?);
+
         // Keep the wifi connected.
         spawner.spawn(task::wifi::wifi_permanent_connection(
             wifi_controller,
@@ -302,4 +309,11 @@ async fn main(spawner: Spawner) {
     //
     // Check and verify the OTA image state now that init has succeeded.
     verify_ota_state();
+
+    //
+    // Play a startup chime.
+    // Queue a pattern on buzzer init.
+    buzzer_channel
+        .send([BuzzerAction::Beep { ms: 100 }].as_ref())
+        .await;
 }
