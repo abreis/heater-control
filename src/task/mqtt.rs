@@ -17,7 +17,7 @@ use alloc::{
 };
 use embassy_net::{IpEndpoint, dns::DnsQueryType, tcp::TcpSocket};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel, pubsub::WaitResult};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN;
 use esp_kvstore::KeyValueStore;
 use esp_storage::FlashStorage;
@@ -42,6 +42,8 @@ const MQTT_TIMEOUT_MS: u32 = 5000;
 const MQTT_PROPERTIES: usize = 16;
 // Largest kvstore configuration we accept.
 const CONFIG_BUFFER_SIZE: usize = 2 * 1024;
+// Max number of missed memlog entries to republish.
+const MEMLOG_LOOKBACK_LIMIT: usize = 20;
 
 // TODO writeme
 const MQTT_DUTY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -182,6 +184,7 @@ pub async fn run(
     // Enable log watching and get a receiver.
     memlog.enable_watch();
     let mut logwatch_receiver = memlog.watch().unwrap();
+    let mut last_log_published = Instant::MIN;
 
     //
     // Connect loop.
@@ -432,15 +435,25 @@ pub async fn run(
                         }
 
                         // Publish logs.
-                        Either9::Future7(log) => {
-                            mqtt_client
-                                .publish(
-                                    &topics[Topic::Log],
-                                    format!("{log}").as_bytes(),
-                                    QualityOfService::Qos0,
-                                    false,
-                                )
-                                .await?;
+                        Either9::Future7(_log) => {
+                            let missed_records = memlog
+                                .records()
+                                .iter()
+                                .rev()
+                                .filter(|record| record.instant > last_log_published)
+                                .take(MEMLOG_LOOKBACK_LIMIT);
+
+                            for record in missed_records {
+                                mqtt_client
+                                    .publish(
+                                        &topics[Topic::Log],
+                                        format!("{record}").as_bytes(),
+                                        QualityOfService::Qos0,
+                                        false,
+                                    )
+                                    .await?;
+                                last_log_published = record.instant;
+                            }
                         }
 
                         // Periodically send a ping to the server.

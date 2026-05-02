@@ -10,6 +10,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct KvConfig {
     pub serial: u64,
+    pub board: KvBoardConfig,
     pub net: KvNetConfig,
     pub wifi: KvWifiControllerConfig,
     pub wifi_sta: KvWifiStationConfig,
@@ -29,6 +30,16 @@ pub struct KvDisplayAppConfig {
 //
 // General settings.
 //
+
+#[derive(Deserialize)]
+pub struct KvBoardConfig {
+    pub antenna: Option<AntennaSwitch>,
+}
+#[derive(Deserialize)]
+pub enum AntennaSwitch {
+    Onboard,
+    External,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "method")]

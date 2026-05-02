@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use crate::task::buzzer::BuzzerAction;
+use crate::{kvconfig::AntennaSwitch, task::buzzer::BuzzerAction};
 use alloc::boxed::Box;
 use alloc::format;
 use embassy_executor::{SpawnError, Spawner};
@@ -85,7 +85,7 @@ async fn main(spawner: Spawner) {
     let _pin12_unused = peripherals.GPIO12;
     let _pin13_unused = peripherals.GPIO13;
     // Antenna selection (see G3).
-    let _pin_antenna_sel = gpio::Output::new(peripherals.GPIO14, gpio::Level::High, output_5ma);
+    let mut pin_antenna_sel = gpio::Output::new(peripherals.GPIO14, gpio::Level::Low, output_5ma);
     let _pin15_unused = peripherals.GPIO15;
     let _pin16_unused = peripherals.GPIO16;
     let _pin17_unused = peripherals.GPIO17;
@@ -133,6 +133,7 @@ async fn main(spawner: Spawner) {
             .expect("failed to deserialize ron config")
     };
 
+    let board_config = kvconfig.board;
     let net_config = kvconfig.net.into();
     let wifi_controller_config = kvconfig.wifi.into();
     let wifi_station_config = kvconfig.wifi_sta.into();
@@ -198,6 +199,12 @@ async fn main(spawner: Spawner) {
     //
     // Task initialization.
     //
+
+    // Select which antenna to use.
+    match board_config.antenna {
+        Some(AntennaSwitch::External) => pin_antenna_sel.set_high(),
+        None | Some(AntennaSwitch::Onboard) => pin_antenna_sel.set_low(),
+    }
 
     // Set up the WiFi.
     let (wifi_controller, wifi_interfaces) = task::wifi::init(
