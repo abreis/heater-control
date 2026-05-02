@@ -3,7 +3,7 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel};
 use embassy_time::Timer;
 use esp_hal::gpio;
 
-const CHANNEL_BACKLOG: usize = 5;
+const CHANNEL_BACKLOG: usize = 2;
 
 pub type BuzzerChannel = &'static channel::Channel<NoopRawMutex, BuzzerPattern, CHANNEL_BACKLOG>;
 pub type BuzzerPattern = &'static [BuzzerAction];

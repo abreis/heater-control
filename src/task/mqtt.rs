@@ -94,7 +94,7 @@ mod topic {
         #[strum(serialize = "duty/set")]
         DutySet,
 
-        // WRITEME
+        // SSR lock/unlock updates.
         #[strum(serialize = "ssr")]
         Ssr,
 

@@ -222,7 +222,7 @@ async fn main(spawner: Spawner) {
     let buzzer_channel = task::buzzer::init();
 
     // Get a watcher to await changes in temperature sensor readings.
-    let tempsensor_watch = task::temp_sensor::init::<5>();
+    let tempsensor_watch = task::temp_sensor::init::<3>();
 
     // Get a watcher to monitor the network interface.
     let netstatus_watch = task::net_monitor::init::<3>();
