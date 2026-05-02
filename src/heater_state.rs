@@ -1,15 +1,14 @@
+use crate::{memlog, task::ssr_control::SsrDutyDynSender};
 use alloc::{boxed::Box, format, string::String};
 use core::ops::{Deref, DerefMut};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
 use embassy_time::{Duration, Instant, Timer};
 use thiserror::Error;
 
-use crate::{memlog, task::ssr_control::SsrDutyDynSender};
-
 // Remotes must check in periodically or the heater shuts off.
 pub const REMOTE_CHECKIN_INTERVAL: Duration = Duration::from_secs(60);
-// How often to check for expired remotes.
-pub const CHECKIN_EXPIRE_INTERVAL: Duration = Duration::from_secs(10);
+// How often to poll for remote check-ins that have passed their expiry.
+pub const REMOTE_EXPIRE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub type SharedState = &'static Mutex<NoopRawMutex, HeaterControlState>;
 
@@ -80,6 +79,7 @@ impl HeaterControlState {
     ///
     /// This transition is always possible.
     pub fn transition_to_off(&mut self) {
+        self.duty = 0;
         self.state = HeaterState::Off
     }
 
@@ -166,7 +166,7 @@ pub async fn expire_remote(
     state: SharedState,
 ) {
     loop {
-        Timer::after(CHECKIN_EXPIRE_INTERVAL).await;
+        Timer::after(REMOTE_EXPIRE_POLL_INTERVAL).await;
 
         let mut state = state.lock().await;
         if let HeaterState::Remote { remote_id, expires } = &state.state {
