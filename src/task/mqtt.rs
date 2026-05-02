@@ -1,8 +1,8 @@
 use crate::{
+    heater_state::SharedState,
     kvconfig::KvConfig,
     memlog::SharedLogger,
     shared_flash::{SharedFlash, SharedFlashMutex},
-    state::SharedState,
     task::{
         net_monitor::NetStatusDynReceiver,
         ota::OtaListenSignal,

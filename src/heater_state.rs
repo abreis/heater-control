@@ -23,6 +23,7 @@ pub struct HeaterControlState {
 pub enum HeaterState {
     #[default]
     Off,
+
     // The heater is being controlled by a remote.
     Remote {
         // An identifier for the remote that is actively controlling the heater.
@@ -30,6 +31,7 @@ pub enum HeaterState {
         // Automatically turn off the heater if a remote has not been seen for some time.
         expires: embassy_time::Instant,
     },
+
     // The heater is being controlled manually.
     Manual,
 }
@@ -92,22 +94,31 @@ impl HeaterControlState {
     /// Updates the duty cycle set by a remote.
     ///
     /// Returns an error if the requesting remote is not the active remote,
-    /// whether because it has failed to check in on time.
+    /// which can also happen if it has failed to check in on time.
     pub fn remote_update_duty(
         &mut self,
         remote_id: impl Into<String>,
         heater_duty: u8,
     ) -> Result<(), StateError> {
         match &mut self.state {
-            HeaterState::Off | HeaterState::Manual => {
-                // Set the mode to remote, record the remote identifier.
+            // Remotes can't grab the heater if it's under manual control.
+            HeaterState::Manual => Err(StateError::ManualControl),
+
+            // A new remote announced itself.
+            HeaterState::Off => {
+                // Set the mode to Remote, record the remote's identifier.
                 self.state = HeaterState::Remote {
                     remote_id: remote_id.into(),
                     expires: Instant::now() + REMOTE_CHECKIN_INTERVAL,
                 };
+
+                // Update the recorded duty.
+                self.duty = heater_duty;
+
                 Ok(())
             }
 
+            // Remote update while in remote control state.
             HeaterState::Remote {
                 remote_id: current_remote,
                 expires,
@@ -141,6 +152,8 @@ impl HeaterControlState {
 pub enum StateError {
     #[error("the heater is being controlled by another remote")]
     RemoteMismatch,
+    #[error("the heater is being controlled manually")]
+    ManualControl,
     #[error("the remote failed to check in and has expired")]
     RemoteExpired,
 }

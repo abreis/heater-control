@@ -19,10 +19,10 @@ use esp_kvstore::KeyValueStore;
 use panic_halt as _;
 use shared_flash::{SharedFlash, SharedFlashMutex};
 
+mod heater_state;
 mod kvconfig;
 mod memlog;
 mod shared_flash;
-mod state;
 mod task;
 
 // Default app-descriptor required by the esp-idf bootloader.
@@ -231,7 +231,7 @@ async fn main(spawner: Spawner) {
     let (ssrcontrol_duty_watch, ssrcontrol_command_pubsub) = task::ssr_control::init::<3, 2, 2>();
 
     // Allocate a shared heater state.
-    let state = state::init();
+    let state = heater_state::init();
 
     // Get a signal to reopen the OTA listener on demand.
     let otalisten_signal = task::ota::init();
@@ -286,7 +286,7 @@ async fn main(spawner: Spawner) {
         )?);
 
         // Shut the heater off if a remote fails to check in.
-        spawner.spawn(state::expire_remote(
+        spawner.spawn(heater_state::expire_remote(
             ssrcontrol_duty_watch.dyn_sender(),
             memlog,
             state,
