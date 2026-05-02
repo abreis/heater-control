@@ -115,7 +115,7 @@ mod topic {
         #[strum(serialize = "log")]
         Log,
 
-        // HeaterState updates.
+        // Heater controller state updates.
         #[strum(serialize = "state")]
         State,
     }
