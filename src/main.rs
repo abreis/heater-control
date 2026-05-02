@@ -68,11 +68,9 @@ async fn main(spawner: Spawner) {
     // A default output config with a 5mA drive strength.
     let output_5ma = gpio::OutputConfig::default().with_drive_strength(gpio::DriveStrength::_5mA);
 
-    // G0 controls the solid state relay (SSR) through a MOSFET.
-    let pin_control_ssr = gpio::Output::new(peripherals.GPIO0, gpio::Level::Low, output_5ma);
+    let _pin0_unused = peripherals.GPIO0;
     let _pin1_unused = peripherals.GPIO1;
-    // G2 is the 1Wire bus commanding the DS18B20 temperature sensors, which are phantom-powered.
-    let pin_sensor_temp = peripherals.GPIO2;
+    let _pin2_unused = peripherals.GPIO2;
     // G3+G14 drive the RF switch. Hold G3 low to enable switch control and G14 low to select
     // the onboard antenna (high would select the external U.FL antenna).
     let _pin_rf_switch_ctrl = gpio::Output::new(peripherals.GPIO3, gpio::Level::Low, output_5ma);
@@ -91,14 +89,16 @@ async fn main(spawner: Spawner) {
     let _pin15_unused = peripherals.GPIO15;
     let _pin16_unused = peripherals.GPIO16;
     let _pin17_unused = peripherals.GPIO17;
-    let _pin18_unused = peripherals.GPIO18;
-    // G19 controls the buzzer.
+    // G18 controls the solid state relay (SSR) through a MOSFET.
+    let pin_control_ssr = gpio::Output::new(peripherals.GPIO18, gpio::Level::Low, output_5ma);
+    // G19 is the 1Wire bus commanding the DS18B20 temperature sensors, which are phantom-powered.
+    let pin_sensor_temp = peripherals.GPIO19;
+    // G20 controls the buzzer.
     let pin_buzzer = gpio::Output::new(
-        peripherals.GPIO19,
+        peripherals.GPIO20,
         gpio::Level::Low,
         gpio::OutputConfig::default().with_drive_strength(gpio::DriveStrength::_5mA),
     );
-    let _pin20_unused = peripherals.GPIO20;
     let _pin21_unused = peripherals.GPIO21;
     let _pin22_unused = peripherals.GPIO22;
     let _pin23_unused = peripherals.GPIO23;
