@@ -436,14 +436,18 @@ pub async fn run(
 
                         // Publish logs.
                         Either9::Future7(_log) => {
-                            let missed_records = memlog
-                                .records()
-                                .iter()
-                                .rev()
-                                .filter(|record| record.instant > last_log_published)
-                                .take(MEMLOG_LOOKBACK_LIMIT);
-
-                            for record in missed_records {
+                            // This looks back and attempts to publish logs we've missed, up to `MEMLOG_LOOKBACK_LIMIT`. It keeps the `.records()` borrow from slipping into the await point, and works only one record at a time to keep memory use low.
+                            let mut published = 0;
+                            while published < MEMLOG_LOOKBACK_LIMIT
+                                && let Some(record) = {
+                                    let records = memlog.records();
+                                    records
+                                        .iter()
+                                        .rev()
+                                        .find(|record| record.instant > last_log_published)
+                                        .cloned()
+                                }
+                            {
                                 mqtt_client
                                     .publish(
                                         &topics[Topic::Log],
@@ -452,7 +456,9 @@ pub async fn run(
                                         false,
                                     )
                                     .await?;
+
                                 last_log_published = record.instant;
+                                published += 1;
                             }
                         }
 
