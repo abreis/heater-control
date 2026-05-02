@@ -285,6 +285,13 @@ async fn main(spawner: Spawner) {
             memlog,
         )?);
 
+        // Lock the SSR if its temperature exceeds the safety limit.
+        spawner.spawn(task::safety::safety(
+            tempsensor_watch.dyn_receiver().unwrap(),
+            ssrcontrol_command_pubsub.dyn_publisher().unwrap(),
+            memlog,
+        )?);
+
         // Shut the heater off if a remote fails to check in.
         spawner.spawn(heater_state::expire_remote(
             ssrcontrol_duty_watch.dyn_sender(),
