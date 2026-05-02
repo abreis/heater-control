@@ -231,7 +231,7 @@ async fn main(spawner: Spawner) {
     let (ssrcontrol_duty_watch, ssrcontrol_command_pubsub) = task::ssr_control::init::<3, 2, 2>();
 
     // Allocate a shared heater state.
-    let state = heater_state::init();
+    let heater_state = heater_state::init();
 
     // Get a signal to reopen the OTA listener on demand.
     let otalisten_signal = task::ota::init();
@@ -296,7 +296,7 @@ async fn main(spawner: Spawner) {
         spawner.spawn(heater_state::expire_remote(
             ssrcontrol_duty_watch.dyn_sender(),
             memlog,
-            state,
+            heater_state,
         )?);
 
         // Spawn the MQTT control task.
@@ -307,7 +307,7 @@ async fn main(spawner: Spawner) {
             ssrcontrol_duty_watch.dyn_sender(),
             ssrcontrol_duty_watch.dyn_receiver().unwrap(),
             ssrcontrol_command_pubsub.dyn_subscriber().unwrap(),
-            state, // TODO
+            heater_state,
             netstatus_watch.dyn_receiver().unwrap(),
             tempsensor_watch.dyn_receiver().unwrap(),
             otalisten_signal,

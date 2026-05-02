@@ -44,8 +44,7 @@ const MQTT_PROPERTIES: usize = 16;
 const CONFIG_BUFFER_SIZE: usize = 2 * 1024;
 // Max number of missed memlog entries to republish.
 const MEMLOG_LOOKBACK_LIMIT: usize = 20;
-
-// TODO writeme
+// Periodically republish the current duty when no duty updates are received.
 const MQTT_DUTY_TIMEOUT: Duration = Duration::from_secs(60);
 
 // A channel to send kvstore configurations back to the main loop for publishing.
@@ -172,7 +171,7 @@ pub async fn run(
     ssrcontrol_duty_sender: SsrDutyDynSender,
     mut ssrcontrol_duty_receiver: SsrDutyDynReceiver,
     mut ssrcontrol_command_subscriber: SsrCommandSubscriber,
-    heater_state: SharedState, // TODO rework
+    heater_state: SharedState,
     mut netstatus_receiver: NetStatusDynReceiver,
     mut tempsensor_receiver: TempSensorDynReceiver,
     otalisten_signal: &'static OtaListenSignal,
@@ -185,6 +184,13 @@ pub async fn run(
     memlog.enable_watch();
     let mut logwatch_receiver = memlog.watch().unwrap();
     let mut last_log_published = Instant::MIN;
+
+    // Enable heater controller state watching and get a receiver.
+    let mut heater_state_receiver = {
+        let mut state = heater_state.lock().await;
+        state.enable_watch();
+        state.watch().unwrap()
+    };
 
     //
     // Connect loop.
@@ -335,9 +341,10 @@ pub async fn run(
                     let config_fut = config_channel.receive();
                     let net_fut = netstatus_receiver.changed();
                     let log_fut = logwatch_receiver.changed();
+                    let state_fut = heater_state_receiver.changed();
 
-                    embassy_infinite_futures::generate_select!(9);
-                    match select9(
+                    embassy_infinite_futures::generate_select!(10);
+                    match select10(
                         duty_fut,
                         &mut duty_periodic_fut,
                         ssrcmd_fut,
@@ -345,13 +352,14 @@ pub async fn run(
                         config_fut,
                         net_fut,
                         log_fut,
+                        state_fut,
                         &mut ping_fut,
                         &mut poll_fut,
                     )
                     .await
                     {
                         // Publish duty updates.
-                        Either9::Future1(duty) => {
+                        Either10::Future1(duty) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::Duty],
@@ -366,7 +374,7 @@ pub async fn run(
                         }
 
                         // Publish the current duty if no updates were issued recently.
-                        Either9::Future2(_timeout) => {
+                        Either10::Future2(_timeout) => {
                             if let Some(duty) = ssrcontrol_duty_receiver.try_get() {
                                 mqtt_client
                                     .publish(
@@ -383,7 +391,7 @@ pub async fn run(
                         }
 
                         // Publish SSR commands.
-                        Either9::Future3(ssr_cmd) => {
+                        Either10::Future3(ssr_cmd) => {
                             if let WaitResult::Message(cmd) = ssr_cmd {
                                 mqtt_client
                                     .publish(
@@ -397,7 +405,7 @@ pub async fn run(
                         }
 
                         // Publish case temperature sensor readings.
-                        Either9::Future4(sensor_data) => {
+                        Either10::Future4(sensor_data) => {
                             if let Ok(temp) = sensor_data.temperature {
                                 mqtt_client
                                     .publish(
@@ -411,7 +419,7 @@ pub async fn run(
                         }
 
                         // Publish config snapshots requested or confirmed by the handler.
-                        Either9::Future5(config) => {
+                        Either10::Future5(config) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::Config],
@@ -423,7 +431,7 @@ pub async fn run(
                         }
 
                         // Publish network status updates.
-                        Either9::Future6(net) => {
+                        Either10::Future6(net) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::Net],
@@ -435,7 +443,7 @@ pub async fn run(
                         }
 
                         // Publish logs.
-                        Either9::Future7(_log) => {
+                        Either10::Future7(_log) => {
                             // This looks back and attempts to publish logs we've missed, up to `MEMLOG_LOOKBACK_LIMIT`. It keeps the `.records()` borrow from slipping into the await point, and works only one record at a time to keep memory use low.
                             let mut published = 0;
                             while published < MEMLOG_LOOKBACK_LIMIT
@@ -462,14 +470,26 @@ pub async fn run(
                             }
                         }
 
+                        // Publish heater controller state updates.
+                        Either10::Future8(controller) => {
+                            mqtt_client
+                                .publish(
+                                    &topics[Topic::State],
+                                    format!("{controller:?}").as_bytes(),
+                                    QualityOfService::Qos0,
+                                    false,
+                                )
+                                .await?;
+                        }
+
                         // Periodically send a ping to the server.
-                        Either9::Future8(_ping) => {
+                        Either10::Future9(_ping) => {
                             mqtt_client.send_ping().await?;
                             ping_fut = Timer::after(MQTT_PING_INTERVAL);
                         }
 
                         // Periodic poll for MQTT messages.
-                        Either9::Future9(_trigger) => {
+                        Either10::Future10(_trigger) => {
                             mqtt_client.poll(false).await?;
                             poll_fut = Timer::after_secs(1);
                         }
@@ -531,7 +551,7 @@ struct MqttHandler<'h> {
     shared_flash: &'static SharedFlashMutex<FlashStorage<'static>>,
     config_sender: ConfigSender<'h>,
     ssrcontrol_duty_sender: SsrDutyDynSender,
-    heater_state: SharedState, // TODO
+    heater_state: SharedState,
     otalisten_signal: &'static OtaListenSignal,
     memlog: SharedLogger,
 }
@@ -552,9 +572,8 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
         };
 
         match message.topic_name {
-            // Receive pincontrol commands on devices/display/<id>/control/set
+            // Receive duty updates on devices/heater/<id>/duty/set
             topic if topic == &self.topics[Topic::DutySet] => {
-                // TODO review
                 let duty_str = core::str::from_utf8(message.payload)?;
 
                 let duty: u8 = duty_str

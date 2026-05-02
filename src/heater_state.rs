@@ -1,9 +1,11 @@
 use crate::{memlog, task::ssr_control::SsrDutyDynSender};
 use alloc::{boxed::Box, format, string::String};
 use core::ops::{Deref, DerefMut};
-use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex, watch};
 use embassy_time::{Duration, Instant, Timer};
 use thiserror::Error;
+
+const HEATER_STATE_WATCHERS: usize = 2;
 
 // Remotes must check in periodically or the heater shuts off.
 pub const REMOTE_CHECKIN_INTERVAL: Duration = Duration::from_secs(60);
@@ -11,11 +13,14 @@ pub const REMOTE_CHECKIN_INTERVAL: Duration = Duration::from_secs(60);
 pub const REMOTE_EXPIRE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub type SharedState = &'static Mutex<NoopRawMutex, HeaterControlState>;
+pub type HeaterControllerDynReceiver = watch::DynReceiver<'static, HeaterController>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HeaterControlState {
     duty: u8,
     controller: HeaterController,
+    // If set, broadcasts controller transitions over the watch channel.
+    watch: Option<&'static watch::Watch<NoopRawMutex, HeaterController, HEATER_STATE_WATCHERS>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +60,19 @@ pub fn init() -> SharedState {
 
 #[allow(dead_code)]
 impl HeaterControlState {
+    pub fn enable_watch(&mut self) {
+        if self.watch.is_none() {
+            self.watch = Some(Box::leak(Box::new(watch::Watch::new())));
+        }
+    }
+
+    // Get a watcher to be notified of controller transitions.
+    //
+    // Returns None if watching is not enabled, or if the number of watchers is exhausted.
+    pub fn watch(&self) -> Option<HeaterControllerDynReceiver> {
+        self.watch.map(|watch| watch.dyn_receiver())?
+    }
+
     pub fn is_remote(&self) -> bool {
         matches!(self.controller, HeaterController::Remote { .. })
     }
@@ -80,15 +98,27 @@ impl HeaterControlState {
     ///
     /// This transition is always possible.
     pub fn clear_control(&mut self) {
-        self.controller = HeaterController::None
+        let changed = !matches!(self.controller, HeaterController::None);
+
+        self.controller = HeaterController::None;
+
+        if changed && let Some(watch) = self.watch {
+            watch.sender().send(self.controller.clone());
+        }
     }
 
     /// Transition to Manual and set a duty cycle.
     ///
     /// This transition is always possible.
     pub fn transition_to_manual(&mut self, heater_duty: u8) {
+        let changed = !matches!(self.controller, HeaterController::Manual);
+
         self.duty = heater_duty;
         self.controller = HeaterController::Manual;
+
+        if changed && let Some(watch) = self.watch {
+            watch.sender().send(self.controller.clone());
+        }
     }
 
     /// Updates the duty cycle set by a remote.
@@ -101,9 +131,11 @@ impl HeaterControlState {
         heater_duty: u8,
     ) -> Result<(), StateError> {
         match &mut self.controller {
+            //
             // Remotes can't grab the heater if it's under manual control.
             HeaterController::Manual => Err(StateError::ManualControl),
 
+            //
             // A new remote announced itself.
             HeaterController::None => {
                 // Set the mode to Remote, record the remote's identifier.
@@ -115,9 +147,15 @@ impl HeaterControlState {
                 // Update the recorded duty.
                 self.duty = heater_duty;
 
+                // Notify the state change.
+                if let Some(watch) = self.watch {
+                    watch.sender().send(self.controller.clone());
+                }
+
                 Ok(())
             }
 
+            //
             // Remote update while in remote control state.
             HeaterController::Remote {
                 remote_id: current_remote,
