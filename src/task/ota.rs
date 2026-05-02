@@ -162,9 +162,11 @@ pub async fn run(
                     let result = handle_session(&mut socket, &mut sha, shared_flash).await;
 
                     if let Err(error) = result {
-                        memlog.warn(format!("ota: upload failed: {error:?}"));
+                        memlog.warn(format!("ota: update failed: {error:?}"));
                         // Open another listening window following an error.
                         listen_signal.signal(OtaListen::Open);
+                    } else {
+                        memlog.info("ota: update complete: new image flashed");
                     }
                 }
             },
@@ -201,7 +203,7 @@ async fn handle_session(
             let frame = frame_reader.read_frame(socket).await?;
 
             match frame {
-                //
+                // Opening frame.
                 ClientFrame::Begin { image_size, sha256 } => {
                     if update.is_some() || image_size == 0 {
                         return Err(OtaError::Protocol);
@@ -233,13 +235,13 @@ async fn handle_session(
                     ServerFrame::BeginAck.write(socket).await?;
                 }
 
-                //
+                // Frames with chunks of the image.
                 ClientFrame::Chunk { data } => {
                     let update = update.as_mut().ok_or(OtaError::Protocol)?;
                     update.write_chunk(&data)?;
                 }
 
-                //
+                // Finishing frame.
                 ClientFrame::Finish => {
                     let update = update.take().ok_or(OtaError::Protocol)?;
                     update.finish_update()?;
