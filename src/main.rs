@@ -5,6 +5,13 @@
 
 extern crate alloc;
 
+mod cpu_usage;
+mod heater_state;
+mod kvconfig;
+mod memlog;
+mod shared_flash;
+mod task;
+
 use crate::{kvconfig::AntennaSwitch, task::buzzer::BuzzerAction};
 use alloc::boxed::Box;
 use alloc::format;
@@ -18,12 +25,6 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_kvstore::KeyValueStore;
 use panic_halt as _;
 use shared_flash::{SharedFlash, SharedFlashMutex};
-
-mod heater_state;
-mod kvconfig;
-mod memlog;
-mod shared_flash;
-mod task;
 
 // Default app-descriptor required by the esp-idf bootloader.
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -49,6 +50,9 @@ async fn main(spawner: Spawner) {
         esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
     let rng = esp_hal::rng::Rng::new();
+
+    // Begin measuring CPU usage.
+    cpu_usage::init();
 
     // Initialize an in-memory logger with space for 480 characters.
     let memlog = memlog::init(480);
