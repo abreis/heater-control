@@ -22,6 +22,7 @@ use esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN;
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal::tsens;
 use esp_kvstore::KeyValueStore;
 use panic_halt as _;
 use shared_flash::{SharedFlash, SharedFlashMutex};
@@ -231,6 +232,9 @@ async fn main(spawner: Spawner) {
     // Get a watcher to monitor the network interface.
     let netstatus_watch = task::net_monitor::init::<3>();
 
+    // Get a watcher to monitor system health.
+    let systemhealth_watch = task::system_health::init::<2>();
+
     // Get a watcher to notify the SSR controller of a new duty cycle.
     let (ssrcontrol_duty_watch, ssrcontrol_command_pubsub) = task::ssr_control::init::<3, 2, 2>();
 
@@ -240,9 +244,9 @@ async fn main(spawner: Spawner) {
     // Get a signal to reopen the OTA listener on demand.
     let otalisten_signal = task::ota::init();
 
-    // // Set up the internal temperature sensor.
-    // let _onboard_sensor =
-    //     tsens::TemperatureSensor::new(peripherals.TSENS, tsens::Config::default()).unwrap();
+    // Set up the internal temperature sensor.
+    let onboard_sensor =
+        tsens::TemperatureSensor::new(peripherals.TSENS, tsens::Config::default()).unwrap();
 
     memlog.info("init: tasks initialized");
 
@@ -263,6 +267,13 @@ async fn main(spawner: Spawner) {
 
         // Monitor the network stack for changes.
         spawner.spawn(task::net_monitor(net_stack, netstatus_watch.dyn_sender())?);
+
+        // Monitor system health.
+        spawner.spawn(task::system_health(
+            onboard_sensor,
+            systemhealth_watch.dyn_sender(),
+            app_settings.health_interval_s,
+        )?);
 
         // Execute OTA image updates.
         spawner.spawn(task::ota::run(
@@ -314,6 +325,7 @@ async fn main(spawner: Spawner) {
             heater_state,
             netstatus_watch.dyn_receiver().unwrap(),
             tempsensor_watch.dyn_receiver().unwrap(),
+            systemhealth_watch.dyn_receiver().unwrap(),
             otalisten_signal,
             memlog,
         )?);

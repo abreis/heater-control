@@ -15,7 +15,7 @@ pub struct KvConfig {
     pub wifi: KvWifiControllerConfig,
     pub wifi_sta: KvWifiStationConfig,
     pub mqtt: KvMqttConfig,
-    pub app: KvDisplayAppConfig,
+    pub app: KvAppConfig,
 }
 
 //
@@ -23,8 +23,10 @@ pub struct KvConfig {
 //
 
 #[derive(Deserialize)]
-pub struct KvDisplayAppConfig {
+pub struct KvAppConfig {
     pub temp_sensor_addr: u64,
+    // How often to gather and publish system health data.
+    pub health_interval_s: Option<u64>,
 }
 
 //

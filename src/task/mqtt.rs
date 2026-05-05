@@ -7,6 +7,7 @@ use crate::{
         net_monitor::NetStatusDynReceiver,
         ota::OtaListenSignal,
         ssr_control::{SsrCommandSubscriber, SsrDutyDynReceiver, SsrDutyDynSender},
+        system_health::SystemHealthDynReceiver,
         temp_sensor::TempSensorDynReceiver,
     },
 };
@@ -110,6 +111,10 @@ mod topic {
         #[strum(serialize = "net")]
         Net,
 
+        // System health updates.
+        #[strum(serialize = "health")]
+        Health,
+
         // Log entries.
         #[strum(serialize = "log")]
         Log,
@@ -174,6 +179,7 @@ pub async fn run(
     heater_state: SharedState,
     mut netstatus_receiver: NetStatusDynReceiver,
     mut tempsensor_receiver: TempSensorDynReceiver,
+    mut systemhealth_receiver: SystemHealthDynReceiver,
     otalisten_signal: &'static OtaListenSignal,
     memlog: SharedLogger,
 ) {
@@ -340,17 +346,19 @@ pub async fn run(
                     let temp_fut = tempsensor_receiver.changed();
                     let config_fut = config_channel.receive();
                     let net_fut = netstatus_receiver.changed();
+                    let health_fut = systemhealth_receiver.changed();
                     let log_fut = logwatch_receiver.changed();
                     let state_fut = heater_state_receiver.changed();
 
-                    embassy_infinite_futures::generate_select!(10);
-                    match select10(
+                    embassy_infinite_futures::generate_select!(11);
+                    match select11(
                         duty_fut,
                         &mut duty_periodic_fut,
                         ssrcmd_fut,
                         temp_fut,
                         config_fut,
                         net_fut,
+                        health_fut,
                         log_fut,
                         state_fut,
                         &mut ping_fut,
@@ -359,7 +367,7 @@ pub async fn run(
                     .await
                     {
                         // Publish duty updates.
-                        Either10::Future1(duty) => {
+                        Either11::Future1(duty) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::Duty],
@@ -374,7 +382,7 @@ pub async fn run(
                         }
 
                         // Publish the current duty if no updates were issued recently.
-                        Either10::Future2(_timeout) => {
+                        Either11::Future2(_timeout) => {
                             if let Some(duty) = ssrcontrol_duty_receiver.try_get() {
                                 mqtt_client
                                     .publish(
@@ -391,7 +399,7 @@ pub async fn run(
                         }
 
                         // Publish SSR commands.
-                        Either10::Future3(ssr_cmd) => {
+                        Either11::Future3(ssr_cmd) => {
                             if let WaitResult::Message(cmd) = ssr_cmd {
                                 mqtt_client
                                     .publish(
@@ -405,7 +413,7 @@ pub async fn run(
                         }
 
                         // Publish case temperature sensor readings.
-                        Either10::Future4(sensor_data) => {
+                        Either11::Future4(sensor_data) => {
                             if let Ok(temp) = sensor_data.temperature {
                                 mqtt_client
                                     .publish(
@@ -419,7 +427,7 @@ pub async fn run(
                         }
 
                         // Publish config snapshots requested or confirmed by the handler.
-                        Either10::Future5(config) => {
+                        Either11::Future5(config) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::Config],
@@ -431,7 +439,7 @@ pub async fn run(
                         }
 
                         // Publish network status updates.
-                        Either10::Future6(net) => {
+                        Either11::Future6(net) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::Net],
@@ -442,8 +450,25 @@ pub async fn run(
                                 .await?;
                         }
 
+                        // Publish system health updates.
+                        Either11::Future7(health) => {
+                            // Note: needs to be increased if SystemHealth grows.
+                            let mut json_buffer = [0u8; 64];
+
+                            if let Ok(len) = serde_json_core::to_slice(&health, &mut json_buffer) {
+                                mqtt_client
+                                    .publish(
+                                        &topics[Topic::Health],
+                                        &json_buffer[..len],
+                                        QualityOfService::Qos0,
+                                        false,
+                                    )
+                                    .await?;
+                            }
+                        }
+
                         // Publish logs.
-                        Either10::Future7(_log) => {
+                        Either11::Future8(_log) => {
                             // This looks back and attempts to publish logs we've missed, up to `MEMLOG_LOOKBACK_LIMIT`. It keeps the `.records()` borrow from slipping into the await point, and works only one record at a time to keep memory use low.
                             let mut published = 0;
                             while published < MEMLOG_LOOKBACK_LIMIT
@@ -471,7 +496,7 @@ pub async fn run(
                         }
 
                         // Publish heater controller state updates.
-                        Either10::Future8(controller) => {
+                        Either11::Future9(controller) => {
                             mqtt_client
                                 .publish(
                                     &topics[Topic::State],
@@ -483,13 +508,13 @@ pub async fn run(
                         }
 
                         // Periodically send a ping to the server.
-                        Either10::Future9(_ping) => {
+                        Either11::Future10(_ping) => {
                             mqtt_client.send_ping().await?;
                             ping_fut = Timer::after(MQTT_PING_INTERVAL);
                         }
 
                         // Periodic poll for MQTT messages.
-                        Either10::Future10(_trigger) => {
+                        Either11::Future11(_trigger) => {
                             mqtt_client.poll(false).await?;
                             poll_fut = Timer::after_secs(1);
                         }
