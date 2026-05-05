@@ -59,6 +59,7 @@ const SUBSCRIBE_TOPICS: &[Topic] = &[
     Topic::ConfigSet,
     Topic::ConfigGet,
     Topic::OtaOpen,
+    Topic::Reset,
 ];
 
 pub struct MqttConfig {
@@ -106,6 +107,10 @@ mod topic {
         // Open an OTA update window.
         #[strum(serialize = "ota/open")]
         OtaOpen,
+
+        // Reset the controller.
+        #[strum(serialize = "reset")]
+        Reset,
 
         // Network interface updates.
         #[strum(serialize = "net")]
@@ -635,13 +640,21 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
                 Ok(())
             }
 
-            // Open an OTA window when messaged on devices/display/<id>/ota/open
+            // Open an OTA window when messaged on devices/heater/<id>/ota/open
             topic if topic == &self.topics[Topic::OtaOpen] => {
                 self.otalisten_signal.signal(super::ota::OtaListen::Open);
                 Ok(())
             }
 
-            // Receive configuration fetch requests on devices/display/<id>/config/get
+            // Reset when messaged on devices/heater/<id>/reset
+            topic if topic == &self.topics[Topic::Reset] => {
+                if !message.retain {
+                    esp_hal::system::software_reset();
+                }
+                Ok(())
+            }
+
+            // Receive configuration fetch requests on devices/heater/<id>/config/get
             topic if topic == &self.topics[Topic::ConfigGet] => {
                 // Note: we deliberately ignore a number of errors. The user confirmation of success is
                 // getting the new config echoed back in the `Config` topic.
@@ -663,7 +676,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
                 Ok(())
             }
 
-            // Receive configuration replacement requests on devices/display/<id>/config/set
+            // Receive configuration replacement requests on devices/heater/<id>/config/set
             topic if topic == &self.topics[Topic::ConfigSet] => {
                 // Note: we deliberately ignore a number of errors. The user confirmation of success is
                 // getting the new config echoed back in the `Config` topic.
