@@ -44,7 +44,7 @@ esp-rtos = { version = "0.3.0", features = ["esp32c6", "embassy", "esp-radio", "
 esp-storage = { version = "0.9.0", features = ["esp32c6"] }
 
 ##
-embassy-infinite-futures = { git = "https://code.saltwing.com/abreis/embassy-infinite-futures.git", tag = "v1.0.0"}
+embassy-infinite-futures = { git = "https://code.saltwing.com/abreis/embassy-infinite-futures.git", tag = "2.0.0"}
 esp-ds18b20 = { git = "https://code.saltwing.com/abreis/esp-ds18b20.git", tag = "v1.0.0" }
 esp-kvstore = { git = "https://code.saltwing.com/abreis/esp-kvstore.git", tag = "0.3.0", features = ["esp32c6"] }
 esp-onewire = { git = "https://code.saltwing.com/abreis/esp-onewire.git", tag = "v1.0.0" }
