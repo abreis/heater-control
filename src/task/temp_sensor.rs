@@ -1,4 +1,7 @@
-use crate::memlog::SharedLogger;
+use crate::{
+    memlog::SharedLogger,
+    task::buzzer::{BuzzerAction, BuzzerChannel},
+};
 use alloc::{boxed::Box, format};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, watch};
 use embassy_time::{Duration, Instant, Timer};
@@ -35,11 +38,20 @@ pub(crate) const CHECKSUM_RETRIES: u8 = 3;
 
 const DS18B20_FAMILY_CODE: u8 = 0x28;
 
+const SENSOR_MISSING_PATTERN: [BuzzerAction; 5] = [
+    BuzzerAction::Beep { ms: 200 },
+    BuzzerAction::Pause { ms: 200 },
+    BuzzerAction::Beep { ms: 200 },
+    BuzzerAction::Pause { ms: 200 },
+    BuzzerAction::Beep { ms: 200 },
+];
+
 #[embassy_executor::task]
 pub async fn temp_sensor(
     onewire_pin: gpio::AnyPin<'static>,
     mut sensor_address: u64,
     tempsensor_sender: TempSensorDynSender,
+    buzzer_channel: BuzzerChannel,
     memlog: SharedLogger,
 ) {
     let mut onewire_bus = OneWireBus::new(onewire_pin);
@@ -48,6 +60,7 @@ pub async fn temp_sensor(
     let discovered_address = match onewire_bus.find_first_device() {
         Ok(address) => address,
         Err(error) => {
+            buzzer_channel.try_send(&SENSOR_MISSING_PATTERN).ok();
             memlog.warn(format!("temp: no sensor found: {error:?}"));
             return;
         }
@@ -60,6 +73,7 @@ pub async fn temp_sensor(
                 sensor_address
             ));
         } else {
+            buzzer_channel.try_send(&SENSOR_MISSING_PATTERN).ok();
             memlog.warn("temp: found a device that is not a DS18B20");
             return;
         }

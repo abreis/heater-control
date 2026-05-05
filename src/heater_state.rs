@@ -1,4 +1,10 @@
-use crate::{memlog, task::ssr_control::SsrDutyDynSender};
+use crate::{
+    memlog,
+    task::{
+        buzzer::{BuzzerAction, BuzzerChannel},
+        ssr_control::SsrDutyDynSender,
+    },
+};
 use alloc::{boxed::Box, format, string::String};
 use core::ops::{Deref, DerefMut};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex, watch};
@@ -6,6 +12,11 @@ use embassy_time::{Duration, Instant, Timer};
 use thiserror::Error;
 
 const HEATER_STATE_WATCHERS: usize = 2;
+const CONTROLLER_NOTIFICATION_PATTERN: [BuzzerAction; 3] = [
+    BuzzerAction::Beep { ms: 75 },
+    BuzzerAction::Pause { ms: 75 },
+    BuzzerAction::Beep { ms: 75 },
+];
 
 // Remotes must check in periodically or the heater shuts off.
 pub const REMOTE_CHECKIN_INTERVAL: Duration = Duration::from_secs(60);
@@ -15,10 +26,11 @@ pub const REMOTE_EXPIRE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub type SharedState = &'static Mutex<NoopRawMutex, HeaterControlState>;
 pub type HeaterControllerDynReceiver = watch::DynReceiver<'static, HeaterController>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct HeaterControlState {
     duty: u8,
     controller: HeaterController,
+    buzzer_channel: BuzzerChannel,
     // If set, broadcasts controller transitions over the watch channel.
     watch: Option<&'static watch::Watch<NoopRawMutex, HeaterController, HEATER_STATE_WATCHERS>>,
 }
@@ -54,8 +66,14 @@ impl DerefMut for HeaterControlState {
     }
 }
 
-pub fn init() -> SharedState {
-    Box::leak(Box::new(Mutex::new(HeaterControlState::default())))
+pub fn init(buzzer_channel: BuzzerChannel) -> SharedState {
+    let state = HeaterControlState {
+        duty: 0,
+        controller: HeaterController::default(),
+        buzzer_channel,
+        watch: None,
+    };
+    Box::leak(Box::new(Mutex::new(state)))
 }
 
 #[allow(dead_code)]
@@ -116,8 +134,14 @@ impl HeaterControlState {
         self.duty = heater_duty;
         self.controller = HeaterController::Manual;
 
-        if changed && let Some(watch) = self.watch {
-            watch.sender().send(self.controller.clone());
+        if changed {
+            self.buzzer_channel
+                .try_send(&CONTROLLER_NOTIFICATION_PATTERN)
+                .ok();
+
+            if let Some(watch) = self.watch {
+                watch.sender().send(self.controller.clone());
+            }
         }
     }
 
@@ -146,6 +170,11 @@ impl HeaterControlState {
 
                 // Update the recorded duty.
                 self.duty = heater_duty;
+
+                // Sound the buzzer.
+                self.buzzer_channel
+                    .try_send(&CONTROLLER_NOTIFICATION_PATTERN)
+                    .ok();
 
                 // Notify the state change.
                 if let Some(watch) = self.watch {

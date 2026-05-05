@@ -239,7 +239,7 @@ async fn main(spawner: Spawner) {
     let (ssrcontrol_duty_watch, ssrcontrol_command_pubsub) = task::ssr_control::init::<3, 2, 2>();
 
     // Allocate a shared heater state.
-    let heater_state = heater_state::init();
+    let heater_state = heater_state::init(buzzer_channel);
 
     // Get a signal to reopen the OTA listener on demand.
     let otalisten_signal = task::ota::init();
@@ -297,6 +297,7 @@ async fn main(spawner: Spawner) {
             pin_sensor_temp.into(),
             app_settings.temp_sensor_addr,
             tempsensor_watch.dyn_sender(),
+            buzzer_channel,
             memlog,
         )?);
 
@@ -304,6 +305,7 @@ async fn main(spawner: Spawner) {
         spawner.spawn(task::safety::safety(
             tempsensor_watch.dyn_receiver().unwrap(),
             ssrcontrol_command_pubsub.dyn_publisher().unwrap(),
+            buzzer_channel,
             memlog,
         )?);
 
