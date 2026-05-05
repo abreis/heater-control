@@ -12,7 +12,7 @@ runner = "espflash flash --monitor --chip esp32c6 --erase-parts ota"
 # messages via USB Serial JTAG. Turn off for best WiFi performance.
 #
 # Warning: when disabled, boot pin must be held low to flash (use button or pin).
-# ESP_PHY_CONFIG_PHY_ENABLE_USB = "false"
+ESP_PHY_CONFIG_PHY_ENABLE_USB = "false"
 
 [build]
 rustflags = [
