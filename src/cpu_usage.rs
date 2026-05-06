@@ -96,9 +96,9 @@ impl CpuUsageMeter {
 
         // Include the open interval up to the caller's sample point.
         let delta = now - self.last_micros;
-        self.total_micros = self.total_micros + delta;
+        self.total_micros += delta;
         if self.state == ExecutorState::Idle {
-            self.idle_micros = self.idle_micros + delta;
+            self.idle_micros += delta;
         }
         self.last_micros = now;
 
@@ -138,10 +138,10 @@ fn _embassy_trace_poll_start(_executor_id: u32) {
 
             let now = Instant::now().duration_since_epoch().as_micros();
             let delta = now - meter.last_micros;
-            meter.total_micros = meter.total_micros + delta;
+            meter.total_micros += delta;
             // Note: assumes we came out of executor_idle. This means we're
             // folding task_ready_begin bookkeeping time into idle time.
-            meter.idle_micros = meter.idle_micros + delta;
+            meter.idle_micros += delta;
 
             meter.state = ExecutorState::Active;
             meter.last_micros = now;
@@ -158,7 +158,7 @@ fn _embassy_trace_executor_idle(_executor_id: u32) {
 
             let now = Instant::now().duration_since_epoch().as_micros();
             let delta = now - meter.last_micros;
-            meter.total_micros = meter.total_micros + delta;
+            meter.total_micros += delta;
 
             meter.state = ExecutorState::Idle;
             meter.last_micros = now;

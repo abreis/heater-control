@@ -78,10 +78,10 @@ pub async fn ssr_control(
             // We simply replace the pattern and continue from the same step position.
             // Since the pattern is evenly distributed, this puts us right into the
             // new duty cycle.
-            if !is_locked {
-                if let Some(new_duty_cycle) = ssrcontrol_duty_receiver.try_changed() {
-                    pattern = generate_evenly_distributed_steps(new_duty_cycle);
-                }
+            if !is_locked
+                && let Some(new_duty_cycle) = ssrcontrol_duty_receiver.try_changed()
+            {
+                pattern = generate_evenly_distributed_steps(new_duty_cycle);
             }
         }
     }
