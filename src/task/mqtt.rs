@@ -602,6 +602,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
         };
 
         match message.topic_name {
+            //
             // Receive duty updates on devices/<id>/duty/set
             topic if topic == &self.topics[Topic::DutySet] => {
                 let duty_str = core::str::from_utf8(message.payload)?;
@@ -614,38 +615,61 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
                     return Err(EventHandlerError::UnexpectedApplicationMessage);
                 }
 
-                // Is there a UserProperty "remote:<id>" indicating that the duty setter is a remote?
-                let control_remote = find_user_property(&message.properties, "remote", None)
+                // Duty setters must identify themselves with a "device:<device_id>" property.
+                let sender_prop = find_user_property(&message.properties, "device", None)
                     .map(|property| property.value());
 
-                if let Some(remote_id) = control_remote {
-                    // The duty sender is a remote.
-                    let state_result = self
-                        .heater_state
-                        .lock()
-                        .await
-                        .remote_update_duty(remote_id, duty);
+                let Some(sender_id) = sender_prop.filter(|id| !id.trim().is_empty()) else {
+                    return Err(EventHandlerError::InvalidApplicationMessage);
+                };
 
-                    if let Err(error) = state_result {
-                        self.memlog.warn(format!("state error: {error}"));
-                        return Err(EventHandlerError::UnexpectedApplicationMessage);
+                // Duty setters must announce the type of control they are requesting
+                // ('remote' or 'manual') with a "control:<type>" property.
+                let control_type = find_user_property(&message.properties, "control", None)
+                    .map(|property| property.value());
+
+                match control_type {
+                    // The duty sender is exerting manual control.
+                    Some("manual") => {
+                        self.heater_state
+                            .lock()
+                            .await
+                            .transition_to_manual(sender_id, duty);
+
+                        self.ssrcontrol_duty_sender.send(duty);
+                        Ok(())
                     }
-                } else {
-                    // No remote indicator means the duty setting is "manual".
-                    self.heater_state.lock().await.transition_to_manual(duty);
+
+                    // The duty sender is a remote.
+                    Some("remote") => {
+                        let state_result = self
+                            .heater_state
+                            .lock()
+                            .await
+                            .remote_update_duty(sender_id, duty);
+
+                        // Remotes can lose control, returning an error.
+                        if state_result.is_err() {
+                            Err(EventHandlerError::UnexpectedApplicationMessage)
+                        } else {
+                            self.ssrcontrol_duty_sender.send(duty);
+                            Ok(())
+                        }
+                    }
+
+                    Some(_) => Err(EventHandlerError::UnexpectedApplicationMessage),
+                    None => Err(EventHandlerError::InvalidApplicationMessage),
                 }
-
-                self.ssrcontrol_duty_sender.send(duty);
-
-                Ok(())
             }
 
+            //
             // Open an OTA window when messaged on devices/<id>/ota/open
             topic if topic == &self.topics[Topic::OtaOpen] => {
                 self.otalisten_signal.signal(super::ota::OtaListen::Open);
                 Ok(())
             }
 
+            //
             // Reset when messaged on devices/<id>/reset
             topic if topic == &self.topics[Topic::Reset] => {
                 if !message.retain {
@@ -654,6 +678,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
                 Ok(())
             }
 
+            //
             // Receive configuration fetch requests on devices/<id>/config/get
             topic if topic == &self.topics[Topic::ConfigGet] => {
                 // Note: we deliberately ignore a number of errors. The user confirmation of success is
@@ -676,6 +701,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
                 Ok(())
             }
 
+            //
             // Receive configuration replacement requests on devices/<id>/config/set
             topic if topic == &self.topics[Topic::ConfigSet] => {
                 // Note: we deliberately ignore a number of errors. The user confirmation of success is
@@ -709,6 +735,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
                 Ok(())
             }
 
+            //
             //
             unrecognized_topic => {
                 self.memlog

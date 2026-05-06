@@ -1,5 +1,5 @@
 use crate::{
-    memlog,
+    memlog::{self, SharedLogger},
     task::{
         buzzer::{BuzzerAction, BuzzerChannel},
         ssr_control::SsrDutyDynSender,
@@ -33,9 +33,10 @@ pub struct HeaterControlState {
     buzzer_channel: BuzzerChannel,
     // If set, broadcasts controller transitions over the watch channel.
     watch: Option<&'static watch::Watch<NoopRawMutex, HeaterController, HEATER_STATE_WATCHERS>>,
+    memlog: SharedLogger,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum HeaterController {
     #[default]
     /// No remote or manual controller is supervising the heater.
@@ -50,7 +51,10 @@ pub enum HeaterController {
     },
 
     /// The heater is being controlled manually.
-    Manual,
+    Manual {
+        // An identifier for the device that is manually controlling the heater.
+        manual_id: String,
+    },
 }
 
 impl Deref for HeaterControlState {
@@ -66,12 +70,13 @@ impl DerefMut for HeaterControlState {
     }
 }
 
-pub fn init(buzzer_channel: BuzzerChannel) -> SharedState {
+pub fn init(buzzer_channel: BuzzerChannel, memlog: SharedLogger) -> SharedState {
     let state = HeaterControlState {
         duty: 0,
         controller: HeaterController::default(),
         buzzer_channel,
         watch: None,
+        memlog,
     };
     Box::leak(Box::new(Mutex::new(state)))
 }
@@ -96,11 +101,11 @@ impl HeaterControlState {
     }
 
     pub fn is_manual(&self) -> bool {
-        matches!(self.controller, HeaterController::Manual)
+        matches!(self.controller, HeaterController::Manual { .. })
     }
 
     pub fn has_no_controller(&self) -> bool {
-        matches!(self.controller, HeaterController::None)
+        self.controller == HeaterController::None
     }
 
     /// Returns the ID of the currently controlling remote, if any.
@@ -116,25 +121,32 @@ impl HeaterControlState {
     ///
     /// This transition is always possible.
     pub fn clear_control(&mut self) {
-        let changed = !matches!(self.controller, HeaterController::None);
+        if self.controller != HeaterController::None {
+            self.controller = HeaterController::None;
 
-        self.controller = HeaterController::None;
+            if let Some(watch) = self.watch {
+                watch.sender().send(self.controller.clone());
+            }
 
-        if changed && let Some(watch) = self.watch {
-            watch.sender().send(self.controller.clone());
+            self.memlog.info("state: control set to None");
         }
     }
 
     /// Transition to Manual and set a duty cycle.
     ///
     /// This transition is always possible.
-    pub fn transition_to_manual(&mut self, heater_duty: u8) {
-        let changed = !matches!(self.controller, HeaterController::Manual);
+    pub fn transition_to_manual(&mut self, device_id: impl Into<String>, heater_duty: u8) {
+        let device_id = device_id.into();
 
         self.duty = heater_duty;
-        self.controller = HeaterController::Manual;
 
-        if changed {
+        let new_state = HeaterController::Manual {
+            manual_id: device_id.clone(),
+        };
+
+        if self.controller != new_state {
+            self.controller = new_state;
+
             self.buzzer_channel
                 .try_send(&CONTROLLER_NOTIFICATION_PATTERN)
                 .ok();
@@ -142,6 +154,10 @@ impl HeaterControlState {
             if let Some(watch) = self.watch {
                 watch.sender().send(self.controller.clone());
             }
+
+            self.memlog.info(format!(
+                "state: control set to Manual by device {device_id}"
+            ));
         }
     }
 
@@ -151,20 +167,18 @@ impl HeaterControlState {
     /// which can also happen if it has failed to check in on time.
     pub fn remote_update_duty(
         &mut self,
-        remote_id: impl Into<String>,
+        device_id: impl Into<String>,
         heater_duty: u8,
     ) -> Result<(), StateError> {
+        let device_id = device_id.into();
+
         match &mut self.controller {
             //
-            // Remotes can't grab the heater if it's under manual control.
-            HeaterController::Manual => Err(StateError::ManualControl),
-
-            //
             // A new remote announced itself.
-            HeaterController::None => {
+            HeaterController::None | HeaterController::Manual { .. } => {
                 // Set the mode to Remote, record the remote's identifier.
                 self.controller = HeaterController::Remote {
-                    remote_id: remote_id.into(),
+                    remote_id: device_id.clone(),
                     expires: Instant::now() + REMOTE_CHECKIN_INTERVAL,
                 };
 
@@ -181,6 +195,10 @@ impl HeaterControlState {
                     watch.sender().send(self.controller.clone());
                 }
 
+                self.memlog.info(format!(
+                    "state: control set to Remote by device {device_id}"
+                ));
+
                 Ok(())
             }
 
@@ -191,8 +209,7 @@ impl HeaterControlState {
                 expires,
             } => {
                 // See if the requesting remote is the one controlling the heater.
-                let remote_id = remote_id.into();
-                if *current_remote != remote_id {
+                if *current_remote != device_id {
                     return Err(StateError::RemoteMismatch);
                 }
 
@@ -219,8 +236,6 @@ impl HeaterControlState {
 pub enum StateError {
     #[error("the heater is being controlled by another remote")]
     RemoteMismatch,
-    #[error("the heater is being controlled manually")]
-    ManualControl,
     #[error("the remote failed to check in and has expired")]
     RemoteExpired,
 }
