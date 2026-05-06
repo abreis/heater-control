@@ -43,8 +43,10 @@ pub async fn ssr_control(
     mut ssrcontrol_duty_receiver: SsrDutyDynReceiver,
     mut ssrcontrol_command_subscriber: SsrCommandSubscriber,
 ) {
-    // Generate an initial pattern for 100% duty cycle.
-    let mut pattern = generate_evenly_distributed_steps(100);
+    // Generate an initial pattern for 0% duty cycle.
+    // On a loss of power, we don't want the heater to come back up at 100%,
+    // particularly if unattended.
+    let mut pattern = generate_evenly_distributed_steps(0);
 
     // Locking the SSR sets its duty to zero and ignores any commands until an unlock.
     let mut is_locked = false;
