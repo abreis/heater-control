@@ -73,7 +73,7 @@ mod topic {
     use alloc::{format, string::String, vec::Vec};
     use strum::{EnumCount, VariantNames};
 
-    const MQTT_TOPIC_ROOT: &str = "devices";
+    const MQTT_TOPIC_ROOT: &str = "devices/heater";
 
     #[derive(Clone, Copy, strum::EnumCount, strum::VariantNames)]
     #[repr(usize)]
@@ -603,7 +603,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
 
         match message.topic_name {
             //
-            // Receive duty updates on devices/<id>/duty/set
+            // Receive duty updates on devices/heater/<id>/duty/set
             topic if topic == &self.topics[Topic::DutySet] => {
                 let duty_str = core::str::from_utf8(message.payload)?;
 
@@ -663,14 +663,14 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
             }
 
             //
-            // Open an OTA window when messaged on devices/<id>/ota/open
+            // Open an OTA window when messaged on devices/heater/<id>/ota/open
             topic if topic == &self.topics[Topic::OtaOpen] => {
                 self.otalisten_signal.signal(super::ota::OtaListen::Open);
                 Ok(())
             }
 
             //
-            // Reset when messaged on devices/<id>/reset
+            // Reset when messaged on devices/heater/<id>/reset
             topic if topic == &self.topics[Topic::Reset] => {
                 if !message.retain {
                     esp_hal::system::software_reset();
@@ -679,7 +679,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
             }
 
             //
-            // Receive configuration fetch requests on devices/<id>/config/get
+            // Receive configuration fetch requests on devices/heater/<id>/config/get
             topic if topic == &self.topics[Topic::ConfigGet] => {
                 // Note: we deliberately ignore a number of errors. The user confirmation of success is
                 // getting the new config echoed back in the `Config` topic.
@@ -702,7 +702,7 @@ impl<'h, const P: usize> EventHandler<P> for MqttHandler<'h> {
             }
 
             //
-            // Receive configuration replacement requests on devices/<id>/config/set
+            // Receive configuration replacement requests on devices/heater/<id>/config/set
             topic if topic == &self.topics[Topic::ConfigSet] => {
                 // Note: we deliberately ignore a number of errors. The user confirmation of success is
                 // getting the new config echoed back in the `Config` topic.
