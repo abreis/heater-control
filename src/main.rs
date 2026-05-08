@@ -32,8 +32,8 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    // let esp_config = esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz);
-    let esp_config = esp_hal::Config::default().with_cpu_clock(CpuClock::_160MHz);
+    // This is a 99% idle application, we can use a lower CPU clock.
+    let esp_config = esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz);
     let peripherals = esp_hal::init(esp_config);
 
     // Heap allocation. ESP32C6 has 512KB SRAM for its high-speed core.
